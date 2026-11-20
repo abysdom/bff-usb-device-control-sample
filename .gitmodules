@@ -1,0 +1,3 @@
+[submodule "bus-filter-framework"]
+	path = bus-filter-framework
+	url = https://github.com/abysdom/bus-filter-framework.git

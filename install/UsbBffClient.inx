@@ -1,0 +1,93 @@
+; UsbBffClient.inx
+;
+; Extension INF that adds the USB BFF client driver as an upper filter on USB hubs.
+; It does not replace the inbox hub driver; it only adds the filter service and declares it
+; as an upper filter (AddFilter) on the matched hub devices.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Extension
+ClassGuid   = {e2f84ce7-8efa-411c-aa69-97454ca4cb57}
+ExtensionId = {D7473CB4-7FAF-4FFB-ADA9-43FAB1725C0C}
+Provider    = %ManufacturerName%
+CatalogFile = UsbBffClient.cat
+DriverVer   = ; set by stampinf
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir      = 13
+UsbBff_CopyFiles    = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+UsbBffClient.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NT$ARCH$.10.0...18362
+
+[Standard.NT$ARCH$.10.0...18362]
+; The ".10.0...18362" decoration restricts these models to Windows 10 version 1903 or later,
+; which is required by [DDInstall.Filters] (1903) and DIRID 13 (1709).
+; Root hubs: matched by their hardware ids. USB\ROOT_HUB is the USB 1.x root hub id and is
+; included for completeness (not verified on real hardware).
+;
+; Every other hub: the driver appends BFF\GENERIC_USB_HUB to the compatible ids of hub children
+; (IRP_MN_QUERY_ID, see Pnp.c), which is matched here. The id is deliberately not a USB format:
+; Inf2Cat rule B2.6.4.9 forbids matching USB\Class_ii[&SubClass_jj[&Prot_kk]] compatible ids.
+; This is an Extension INF, so the inbox hub driver stays the base driver of those hubs.
+%RootHub.Desc%       = UsbBff_Install, USB\ROOT_HUB
+%RootHub20.Desc%     = UsbBff_Install, USB\ROOT_HUB20
+%RootHub30.Desc%     = UsbBff_Install, USB\ROOT_HUB30
+%GenericUsbHub.Desc% = UsbBff_Install, BFF\GENERIC_USB_HUB
+
+[UsbBff_Install.NT]
+CopyFiles = UsbBff_CopyFiles
+
+[UsbBff_CopyFiles]
+UsbBffClient.sys
+
+[UsbBff_Install.NT.Filters]
+; Declarative filter model: does not touch the UpperFilters registry value.
+; Supported on Windows 10 version 1903 (build 18362) and later.
+AddFilter = UsbBffClient,, UsbBff_Filter_Inst
+
+[UsbBff_Filter_Inst]
+FilterPosition = Upper
+
+[UsbBff_Install.NT.Services]
+; No SPSVCINST_ASSOCSERVICE: the inbox hub driver owns the function service.
+AddService = UsbBffClient,, UsbBff_Service_Inst
+
+[UsbBff_Service_Inst]
+DisplayName   = %UsbBff.SvcDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\UsbBffClient.sys
+AddReg        = UsbBff_Service_AddReg
+
+[UsbBff_Service_AddReg]
+; HKR in a service install section is HKLM\SYSTEM\CurrentControlSet\Services\UsbBffClient.
+; 0x00010003 = FLG_ADDREG_TYPE_DWORD | FLG_ADDREG_NOCLOBBER: the defaults are written once and a
+; value changed by an administrator survives a reinstall or an update.
+; EnableCompositeCallback: 0 = do not offer the composite configuration interface (Path B).
+; EnableHubIdInjection:    0 = never modify the compatible ids of hub children.
+HKR,Parameters,EnableCompositeCallback,0x00010003,1
+HKR,Parameters,EnableHubIdInjection,0x00010003,1
+
+[UsbBff_Install.NT.Wdf]
+KmdfService = UsbBffClient, UsbBff_wdfsect
+
+[UsbBff_wdfsect]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+ManufacturerName = "BFF USB Device Control Sample"
+DiskName         = "USB BFF Client Installation Disk"
+RootHub.Desc     = "USB Root Hub with USB BFF Client"
+RootHub20.Desc   = "USB Root Hub (2.0) with USB BFF Client"
+RootHub30.Desc   = "USB Root Hub (3.0) with USB BFF Client"
+GenericUsbHub.Desc = "USB Hub with USB BFF Client"
+UsbBff.SvcDesc   = "USB BFF Client Filter"
