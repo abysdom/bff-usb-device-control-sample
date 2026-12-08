@@ -9,6 +9,8 @@ Abstract:
     BFF_DISPATCH_PNP handlers for the child filter device objects.
 
       - IRP_MN_START_DEVICE:      forwarded synchronously, then the device is marked Started.
+                                  Fallback (D7): an enforced Block that still reaches START_DEVICE
+                                  is failed with STATUS_ACCESS_DENIED before it is forwarded.
       - IRP_MN_SURPRISE_REMOVAL:  device is marked Removed, then the IRP is forwarded.
       - IRP_MN_QUERY_INTERFACE:   answers USB_BUS_INTERFACE_USBC_CONFIGURATION_GUID (Path B),
                                   everything else is forwarded.
@@ -24,8 +26,9 @@ Path B (composite devices):
     StartDeviceCallback receives the device and configuration descriptors. The callback copies
     the interface-level class information into the inventory.
 
-    The callback ALWAYS returns STATUS_SUCCESS and supplies no function descriptors
-    (*FunctionDescriptorBuffer = NULL, length 0).
+    The callback supplies no function descriptors (*FunctionDescriptorBuffer = NULL, length 0).
+    It normally returns STATUS_SUCCESS; M2 may return STATUS_NOT_SUPPORTED for an enforced Block
+    when CompositeBlockAction is FailCallback.
 
     MEASURED (this is not documented behaviour): returning STATUS_NOT_SUPPORTED does NOT make
     usbccgp fall back to its default grouping; the PnP manager removes the whole composite
@@ -54,6 +57,7 @@ Environment:
 --*/
 
 #include "UsbBffClient.h"
+#include "..\..\shared\UsbBffProtocol.h"
 
 // The id injected into the compatible id list of hub children. It is deliberately not a USB
 // format (no "USB\" prefix): Inf2Cat rule B2.6.4.9 restricts USB compatible id matching.
@@ -114,6 +118,19 @@ UsbBffPnpStart(
 
     PAGED_CODE();
 
+    if (ctx != NULL &&
+        InterlockedCompareExchange(&ctx->Decision, 0, 0) == UsbBffDecisionBlock &&
+        InterlockedCompareExchange(&ctx->PolicyEnforced, 0, 0))
+    {
+        // Reaching this point means the capabilities path did not stop the device.
+        USBBFF_LOG(("%s: PDO %p: START_DEVICE denied by enforced Block (fallback path)\n",
+                    __FUNCTION__, ctx->PhysicalDeviceObject));
+
+        Irp->IoStatus.Status = STATUS_ACCESS_DENIED;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_ACCESS_DENIED;
+    }
+
     // START_DEVICE must be handled by the lower drivers first.
     if (!IoForwardIrpSynchronously(BffDeviceWdmGetAttachedDevice(BffDevice), Irp))
     {
@@ -148,6 +165,14 @@ UsbBffPnpSurpriseRemoval(
     if (ctx != NULL)
     {
         InterlockedExchange(&ctx->State, UsbBffStateRemoved);
+        if (InterlockedCompareExchange(&ctx->Decision, 0, 0) == UsbBffDecisionBlock &&
+            (InterlockedCompareExchange(&ctx->Enforcement, 0, 0) ==
+                 UsbBffEnforcementRevokeRequested ||
+             InterlockedCompareExchange(&ctx->Enforcement, 0, 0) ==
+                 UsbBffEnforcementCyclePending))
+        {
+            InterlockedExchange(&ctx->Enforcement, UsbBffEnforcementRevoked);
+        }
     }
 
     // The IRP must be forwarded with STATUS_SUCCESS; nothing else to do here.
@@ -202,9 +227,8 @@ Routine Description:
     device. The descriptor buffers belong to usbccgp: everything needed is copied out during the
     call and no pointer is kept.
 
-    This routine ALWAYS returns STATUS_SUCCESS, whatever happened while observing. Any other
-    status makes usbccgp fail the start and the PnP manager removes the device (measured, see the
-    module header). No custom function descriptors are provided.
+    Observation failures are fail-open. The only intentional failure is an enforced Block using
+    the FailCallback composite action. No custom function descriptors are provided.
 
 --*/
 {
@@ -242,6 +266,10 @@ Routine Description:
     }
     else
     {
+        ULONG compositeAction;
+        ULONG revokeMode;
+        BOOLEAN block = UsbBffInventoryEvaluateByPdo(PdoDeviceObject, &compositeAction, &revokeMode);
+
         USBBFF_LOG(("%s: PDO %p VID_%04X&PID_%04X: %u interfaces, category mask %x\n",
                     __FUNCTION__,
                     PdoDeviceObject,
@@ -249,6 +277,24 @@ Routine Description:
                     DeviceDescriptor->idProduct,
                     (unsigned)classification.InterfaceCount,
                     (unsigned)classification.InterfaceCategoryMask));
+
+        if (block && compositeAction == USB_BFF_COMPOSITE_FAIL_CALLBACK)
+        {
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (block && compositeAction == USB_BFF_COMPOSITE_REVOKE)
+        {
+            if (revokeMode == USB_BFF_REVOKE_CYCLE_PORT)
+            {
+                UsbBffEnforcementReevaluateByPdo(PdoDeviceObject);
+            }
+            else
+            {
+                ObReferenceObject(PdoDeviceObject);
+                IoInvalidateDeviceState(PdoDeviceObject);
+                ObDereferenceObject(PdoDeviceObject);
+            }
+        }
     }
 
     return STATUS_SUCCESS;

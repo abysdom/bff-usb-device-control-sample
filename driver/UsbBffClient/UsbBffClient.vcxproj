@@ -115,7 +115,9 @@
     <ClCompile Include="Control.c" />
     <ClCompile Include="Device.c" />
     <ClCompile Include="Driver.c" />
+    <ClCompile Include="Enforcement.c" />
     <ClCompile Include="Inventory.c" />
+    <ClCompile Include="Policy.c" />
     <ClCompile Include="Pnp.c" />
     <ClCompile Include="UsbClassification.c" />
     <ClCompile Include="UsbIdentity.c" />
@@ -123,6 +125,7 @@
   <ItemGroup>
     <ClInclude Include="..\..\bus-filter-framework\bff\bff.h" />
     <ClInclude Include="..\..\bus-filter-framework\bff\private.h" />
+    <ClInclude Include="..\..\shared\UsbBffProtocol.h" />
     <ClInclude Include="UsbBffClient.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

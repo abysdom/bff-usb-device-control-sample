@@ -92,7 +92,7 @@ typedef enum _USBBFF_CATEGORY
 // Bit mask helper used for USBBFF_CLASSIFICATION::InterfaceCategoryMask.
 #define USBBFF_CAT_MASK(c)          (1UL << (c))
 
-// Lifecycle subset used by M1. M2 adds the policy-related states.
+// Lifecycle states; policy state is tracked by Decision/Enforcement/RestartRequired.
 typedef enum _USBBFF_STATE
 {
     UsbBffStateDiscovered = 0,
@@ -101,6 +101,38 @@ typedef enum _USBBFF_STATE
     UsbBffStateStarted,
     UsbBffStateRemoved
 } USBBFF_STATE;
+
+typedef enum _USBBFF_DECISION
+{
+    UsbBffDecisionNone = 0,
+    UsbBffDecisionAllow,
+    UsbBffDecisionAudit,
+    UsbBffDecisionBlock
+} USBBFF_DECISION;
+
+typedef enum _USBBFF_REASON
+{
+    UsbBffReasonNone = 0,
+    UsbBffReasonRule,
+    UsbBffReasonDefault,
+    UsbBffReasonNoPolicy,
+    UsbBffReasonProtected,
+    UsbBffReasonIdentityUnavailable,
+    UsbBffReasonAuditOnly,
+    UsbBffReasonEnforcementOff
+} USBBFF_REASON;
+
+typedef enum _USBBFF_ENFORCEMENT
+{
+    UsbBffEnforcementNotEvaluated = 0,
+    UsbBffEnforcementNotEnforced,
+    UsbBffEnforcementHwDisabled,
+    UsbBffEnforcementRevokeRequested,
+    UsbBffEnforcementRevoked,
+    UsbBffEnforcementCallbackFailed,
+    UsbBffEnforcementCyclePending,
+    UsbBffEnforcementCycleFailed
+} USBBFF_ENFORCEMENT;
 
 // IdentityFlags bits: which sources contributed to the identity.
 #define USBBFF_ID_SRC_HUB_CONFIG_INFO       0x00000001  // Path A: IOCTL_INTERNAL_USB_GET_DEVICE_CONFIG_INFO
@@ -173,6 +205,19 @@ typedef struct _USBBFF_DEVICE_CONTEXT
     ULONG                       IdentityFlags;      // USBBFF_ID_*
     ULONG                       Generation;         // inventory generation of the last change
     ULONGLONG                   StartTime100ns;     // KeQueryInterruptTime() when START_DEVICE succeeded
+    volatile LONG               Decision;            // USBBFF_DECISION
+    volatile LONG               Enforcement;         // USBBFF_ENFORCEMENT
+    volatile LONG               PolicyEnforced;
+    volatile LONG               RestartRequired;
+    ULONG                       Reason;
+    ULONG                       ReasonCode;
+    GUID                        PolicyId;
+    ULONG                       PolicyVersion;
+    ULONG                       RuleIndex;
+    volatile LONG               RevokeMode;
+    volatile LONG               HideBlockedDevices;
+    volatile LONG               CompositeBlockAction;
+    ULONGLONG                   DecisionTime100ns;
 
     USBBFF_DEVICE_IDENTITY      Identity;
     USBBFF_CONNECTION_IDENTITY  Connection;
@@ -277,12 +322,49 @@ typedef struct _USBBFF_DEVICE_SNAPSHOT
     USBBFF_DEVICE_IDENTITY      Identity;
     USBBFF_CONNECTION_IDENTITY  Connection;
     USBBFF_CLASSIFICATION       Classification;
+    USBBFF_DECISION             Decision;
+    USBBFF_ENFORCEMENT          Enforcement;
+    BOOLEAN                     RestartRequired;
+    ULONG                       Reason;
+    ULONG                       ReasonCode;
+    GUID                        PolicyId;
+    ULONG                       PolicyVersion;
+    ULONG                       RuleIndex;
+    ULONGLONG                   DecisionTime100ns;
 } USBBFF_DEVICE_SNAPSHOT, *PUSBBFF_DEVICE_SNAPSHOT;
+
+typedef struct _USBBFF_POLICY_RESULT
+{
+    USBBFF_DECISION Decision;
+    USBBFF_REASON Reason;
+    ULONG ReasonCode;
+    ULONG RuleIndex;
+    BOOLEAN Enforced;
+    BOOLEAN HideBlockedDevices;
+    ULONG RevokeMode;
+    ULONG CompositeBlockAction;
+    GUID PolicyId;
+    ULONG PolicyVersion;
+} USBBFF_POLICY_RESULT, *PUSBBFF_POLICY_RESULT;
+
+typedef struct _USBBFF_CYCLE_TARGET
+{
+    BFFDEVICE BffDevice;
+    PIRP Irp;
+    PDEVICE_OBJECT Pdo;
+    BOOLEAN CyclePort;
+} USBBFF_CYCLE_TARGET, *PUSBBFF_CYCLE_TARGET;
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 UsbBffInventoryInitialize(
     _In_ WDFDRIVER Driver
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+UsbBffIdentityCacheLookup(
+    _Inout_ PUSBBFF_DEVICE_CONTEXT Ctx
     );
 
 // Lock order: the BFF parent lock (held around BFF_DEVICE_REMOVE) is always taken BEFORE the
@@ -300,9 +382,8 @@ UsbBffInventoryRemove(
     _Inout_ PUSBBFF_DEVICE_CONTEXT Ctx
     );
 
-// Applies interface-level descriptor data to the entry that owns this PDO (identity, classification,
-// IdentityPending -> IdentityReady). Currently unused: no source of descriptors is implemented
-// (see M1-Design.md section 10). Returns FALSE if no entry has this PDO.
+// Applies interface-level descriptor data to the entry that owns this PDO and updates the
+// identity cache. Returns FALSE if no entry has this PDO.
 _IRQL_requires_(PASSIVE_LEVEL)
 BOOLEAN
 UsbBffInventoryApplyDescriptorsByPdo(
@@ -339,6 +420,41 @@ UsbBffInventorySnapshot(
     _Out_ PULONG                Generation
     );
 
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+UsbBffInventoryEvaluateContext(
+    _Inout_ PUSBBFF_DEVICE_CONTEXT Ctx,
+    _Out_opt_ PUSBBFF_POLICY_RESULT Result
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+BOOLEAN
+UsbBffInventoryEvaluateByPdo(
+    _In_ PDEVICE_OBJECT Pdo,
+    _Out_ PULONG CompositeBlockAction,
+    _Out_ PULONG RevokeMode
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+UsbBffInventoryReevaluateAll(
+    VOID
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+UsbBffInventoryCollectCycleTargets(
+    _In_opt_ PDEVICE_OBJECT TargetPdo,
+    _Outptr_result_buffer_maybenull_(*TargetCount) PUSBBFF_CYCLE_TARGET *Targets,
+    _Out_ PULONG TargetCount
+    );
+
+VOID
+UsbBffEnforcementSendCycleTargets(
+    _In_reads_(TargetCount) PUSBBFF_CYCLE_TARGET Targets,
+    _In_ ULONG TargetCount
+    );
+
 // ---------------------------------------------------------------------------
 // Device.c
 // ---------------------------------------------------------------------------
@@ -353,7 +469,67 @@ BFF_DEVICE_ADD    UsbBffDeviceAdd;
 BFF_DEVICE_REMOVE UsbBffDeviceRemove;
 
 // ---------------------------------------------------------------------------
-// Control.c -- read-only control device (M1)
+// Policy.c
+// ---------------------------------------------------------------------------
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+UsbBffPolicyInitialize(
+    _In_ WDFDRIVER Driver
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+UsbBffPolicyEvaluate(
+    _In_ const USBBFF_DEVICE_CONTEXT *Ctx,
+    _Out_ PUSBBFF_POLICY_RESULT Result
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+UsbBffPolicySet(
+    _In_reads_bytes_(InputLength) const VOID *Input,
+    _In_ ULONG InputLength
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+UsbBffPolicyRemove(
+    VOID
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+UsbBffPolicyGetSummary(
+    _Out_ PVOID Summary
+    );
+
+extern BOOLEAN UsbBffEnableEnforcement;
+extern ULONG UsbBffNoPolicyDecision;
+
+// ---------------------------------------------------------------------------
+// Enforcement.c
+// ---------------------------------------------------------------------------
+
+BFF_DISPATCH_PNP UsbBffPnpQueryCapabilities;
+BFF_DISPATCH_PNP UsbBffPnpQueryPnpDeviceState;
+BFF_DISPATCH_PNP UsbBffPnpQueryRemoveDevice;
+BFF_DISPATCH_PNP UsbBffPnpCancelRemoveDevice;
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+UsbBffEnforcementReevaluateAll(
+    VOID
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+UsbBffEnforcementReevaluateByPdo(
+    _In_ PDEVICE_OBJECT Pdo
+    );
+
+// ---------------------------------------------------------------------------
+// Control.c -- control device
 // ---------------------------------------------------------------------------
 
 _IRQL_requires_(PASSIVE_LEVEL)

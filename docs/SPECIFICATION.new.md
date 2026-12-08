@@ -653,6 +653,18 @@ Composite Device
 
 這應列為 Advanced Integration Scenario。
 
+## 12.2 Identity Availability and First-Insert Limitation
+
+啟動前封鎖發生在 `IRP_MN_QUERY_CAPABILITIES`，此時 usbccgp 尚未載入，client 拿不到 composite 裝置的 descriptor，也就沒有 interface-level 資料。Sample 以下列方式處理：
+
+- **Identity cache：** 以「instance id + VID/PID/bcdDevice」為鍵，保存 `USBC_START_DEVICE_CALLBACK` 取得的 interface classification（最多 64 筆，LRU）。
+- **第一次插入（cache miss）：** interface 資料未知，該 composite 裝置視為 protected（見 §15），除非規則明確帶 `OVERRIDE_PROTECTED` 且只以 VID/PID/serial/container 比對，否則放行。
+- **callback 階段：** 取得 descriptor 後寫入 cache 並重新評估。若結果為已強制的 Block，依 `CompositeBlockAction` 處理：`FailCallback`（預設）使 callback 回傳失敗，或 `Revoke` 走 §18 的撤銷流程。
+- **`FailCallback` 的限制：** 這是未文件化行為。實測 PnP 會移除整個 composite 裝置，Device Manager 顯示代碼 10 且**可見**。同一裝置再次插入時 cache 命中，改在 `QUERY_CAPABILITIES` 被封鎖（代碼 29，預設隱藏）。
+- **Callback 的回傳值：** 只有「已強制的 Block 且 `CompositeBlockAction = FailCallback`」時才回傳失敗；其他所有路徑一律回傳 `STATUS_SUCCESS`，不得以失敗狀態表示「不處理」。
+
+因此 composite 的 interface-level 規則在第一次插入時無法保證生效，這是已知限制，不是 BFF 的限制。
+
 ---
 
 # 13. Policy Model
@@ -670,8 +682,8 @@ Policy decision：
 
 ```text
 Allow
-Block
 Audit
+Block
 ```
 
 Policy 必須包含：
@@ -763,6 +775,27 @@ Last Known Good Policy
 
 這個 fail-safe / fail-open / fail-closed 行為屬於 **sample/DLP architecture**，不是 BFF feature。
 
+## 15.1 Sample Defaults (M2)
+
+- **預設 fail-open。** 沒有 policy 時，決定為 Allow（Reason = `NoPolicy`）。Registry 值 `NoPolicyDecision` 可設為 Allow（1，預設）或 Audit（2）。Sample 不提供「沒有 policy 就全擋」的設定。
+- **Protected devices 不可被封鎖**，除非規則明確帶 `OVERRIDE_PROTECTED`：
+  - hub；
+  - 所有 interface 都只屬於 HID 的裝置（鍵盤、滑鼠）；
+  - identity 不完整的 composite（見 §12.2）；
+  - 沒有分類資訊來源（hub config info 或 descriptors）的裝置；
+  - 沒有任何 identity 來源的 PDO（例如 delete-pending 的殘留 PDO）。
+
+  `DefaultDecision` 與 `IdentityUnavailableDecision` 產生的 Block **永遠不能**覆寫保護。
+- **Audit-only 模式**永不執行任何封鎖或撤銷，只記錄「若為 Enforce 會怎麼做」。
+- **全域安全閥** `EnableEnforcement`（registry，預設 1）：設為 0 時，不論 policy 內容一律不封鎖、不撤銷。它只對**之後的查詢**生效；已被封鎖的裝置需要重新插入才會恢復。
+- 封鎖後的裝置預設在 Device Manager 隱藏（`NoDisplayInUI`），誤封鎖不易察覺，診斷以 `ENUM_DEVICES` 與「顯示隱藏的裝置」為準。上述保護機制因此是必要的。
+
+## 15.2 No-Policy Window (M2 Limitation)
+
+M2 的 policy cache 只存在記憶體，**不持久化**。重新開機（或 driver 重新載入）之後，在 user mode 重新送入 policy 之前，所有裝置依 `NoPolicyDecision`（預設 Allow）放行：此期間插入或已存在的裝置會被啟動，policy 送入後才進入 §18 的撤銷流程。
+
+此時間窗由 M3 的 Last-Known-Good 持久化消除。在那之前，文件與 README 必須明確標示這項限制。
+
 ---
 
 # 16. Device Lifecycle
@@ -798,26 +831,58 @@ Device discovered
     ↓
 Policy = Block
     ↓
+IRP_MN_QUERY_CAPABILITIES
+    ↓
+HardwareDisabled + NoDisplayInUI
+    ↓
 Device never starts
 ```
 
+Start-time blocking 由 client 在 `IRP_MN_QUERY_CAPABILITIES` 的回應中設定 `HardwareDisabled`（及可選的 `NoDisplayInUI`）達成。PnP 不會啟動該裝置，function driver 不會載入，裝置在 Device Manager 顯示為代碼 29。`BFF_DEVICE_ADD` 一律回傳成功，不以失敗狀態遮蔽 PDO，因為 PnP 擁有裝置的生命週期。
+
 ## Post-start revocation
+
+預設流程（`RevokeMode = CyclePort`）：
 
 ```text
 Device already running
     ↓
-Policy changes
+Policy changed (SET_POLICY / REMOVE_POLICY)
+    ↓
+Client re-evaluates and acquires a RemoveLock reference
+    ↓
+IOCTL_INTERNAL_USB_CYCLE_PORT (asynchronous)
+    ↓
+Hub re-enumerates the device with a new PDO
+    ↓
+IRP_MN_QUERY_CAPABILITIES
+    ↓
+HardwareDisabled + NoDisplayInUI
+    ↓
+Device never starts again
+```
+
+此流程的特性：
+
+- 撤銷是**強制**的，等同於實體拔除；使用中的磁碟可能遺失資料，是否接受由產品決定。
+- 撤銷是**非同步**的；`SET_POLICY` 的完成狀態只代表 policy 已安裝，結果須由 inventory 觀察。
+- **解除封鎖需要重新插入裝置**（`RestartRequired`）。已被 PnP 移除的 PDO 無法再被 hub 重新列舉。
+
+可選模式（`RevokeMode = Disable` 或 `Failed`，S9、S12 已驗證）：
+
+```text
+Policy changed
     ↓
 IoInvalidateDeviceState()
     ↓
 IRP_MN_QUERY_PNP_DEVICE_STATE
     ↓
-PNP_DEVICE_DISABLED
+PNP_DEVICE_DISABLED (or PNP_DEVICE_FAILED)
     ↓
-SURPRISE_REMOVAL
-    ↓
-REMOVE_DEVICE
+PnP Manager (may be vetoed by open handles)
 ```
+
+S9、S12 已在測試環境驗證：PnP 查詢會到達 handler，`Information` 依 `PNP_DEVICE_STATE` flags 解讀，`STATUS_NOT_SUPPORTED` 以沒有既有 flags 處理；`Disable` / `Failed` 的撤銷路徑亦已實測。Device Manager 呈現代碼 29；開啟中的 handle 可能否決 `Disable`。
 
 Sample 應示範這兩種 enforcement path。
 
@@ -859,21 +924,30 @@ Running Device
 Policy changed
       │
       ▼
-Client invalidates device state
+Client re-evaluates, acquires RemoveLock
       │
       ▼
-IRP_MN_QUERY_PNP_DEVICE_STATE
+IOCTL_INTERNAL_USB_CYCLE_PORT (asynchronous)
       │
       ▼
-PNP_DEVICE_DISABLED
+Hub re-enumerates the device with a new PDO
       │
       ▼
-PnP Manager
+IRP_MN_QUERY_CAPABILITIES
       │
-      ├── IRP_MN_SURPRISE_REMOVAL
+      ▼
+HardwareDisabled + NoDisplayInUI
       │
-      └── IRP_MN_REMOVE_DEVICE
+      ▼
+PnP Manager never starts the device
 ```
+
+說明：
+
+- 撤銷是強制且非同步的，相當於拔除後重新插入。
+- 解除封鎖需要實體重新插入裝置（`RestartRequired`）。
+- 非同步的 `IOCTL_INTERNAL_USB_CYCLE_PORT` 以 BFF RemoveLock 保護，是 §26 RemoveLock 的實際示範情境。
+- 可選模式 `Disable` / `Failed` 使用 `IoInvalidateDeviceState()` 與 `PNP_DEVICE_DISABLED` / `PNP_DEVICE_FAILED`（S9、S12 已在測試環境驗證）；開啟中的 handle 可能否決 `Disable`，Device Manager 呈現代碼 29。
 
 這是展示 enterprise device-control 所需能力的重要 demo。
 
@@ -938,6 +1012,21 @@ IOCTL_USB_BFF_GET_EVENTS
 
 這些 IOCTL 屬於 **USB BFF Client**，不是 BFF API。
 
+M2 實際使用的函式碼（`FILE_DEVICE_UNKNOWN`、`METHOD_BUFFERED`）：
+
+| IOCTL | 函式碼 | 存取 | 狀態 |
+|---|---|---|---|
+| `GET_VERSION` | 0x800 | READ | M1 |
+| `GET_CAPABILITIES` | 0x801 | READ | M2 |
+| `ENUM_DEVICES`（V1 / V2） | 0x802 | READ | M1 / M2 |
+| `GET_DEVICE_INFO` | 0x803 | READ | 保留 |
+| `SET_POLICY` | 0x804 | WRITE | M2 |
+| `REMOVE_POLICY` | 0x805 | WRITE | M2 |
+| `GET_EVENTS` | 0x806 | READ | 保留（M3） |
+| `GET_POLICY`（摘要） | 0x807 | READ | M2 |
+
+`SET_POLICY` / `REMOVE_POLICY` 為最小形式，提前於 M2 實作以便測試；Service、事件佇列與 policy 同步仍屬 M3。
+
 ---
 
 # 21. IOCTL Design Requirements
@@ -954,25 +1043,38 @@ IOCTL_USB_BFF_GET_EVENTS
 - Policy update 必須 atomic
 - Event queue 必須具備明確 lifetime / overflow semantics
 
-例如：
+例如（M2 的 `SET_POLICY` 輸入，摘要；完整定義見 `shared/UsbBffProtocol.h`）：
 
 ```c
-typedef struct _USB_BFF_POLICY_V1 {
+typedef struct _USB_BFF_POLICY_HEADER_V2 {
     ULONG Size;
     ULONG Version;
-
-    GUID PolicyId;
-
-    USB_DEVICE_CONTROL_MODE Mode;
-
-    ULONG Decision;
-
-    ULONG Reason;
-
+    ULONG Flags;                        // USB_BFF_SET_POLICY_FORCE
+    GUID  PolicyId;
     ULONG PolicyVersion;
-
-} USB_BFF_POLICY_V1;
+    ULONG Mode;                         // AuditOnly / Enforce
+    ULONG DefaultDecision;
+    ULONG DefaultReasonCode;
+    ULONG IdentityUnavailableDecision;
+    ULONG RevokeMode;                   // Disable / Failed / CyclePort
+    ULONG CompositeBlockAction;         // FailCallback / Revoke
+    ULONG HideBlockedDevices;
+    ULONGLONG EffectiveTime100ns;       // 0 = stamped by the driver on acceptance
+    ULONG RuleCount;
+    USB_BFF_POLICY_RULE_V2 Rules[1];
+} USB_BFF_POLICY_HEADER_V2;
 ```
+
+`SET_POLICY` 的驗證要求：
+
+- `Size`、`Version`、`RuleCount` 與每個規則的 `Size` 必須一致；「header + RuleCount × 規則大小」以 safe-math 計算、不得溢位，且必須等於實際 buffer 長度。
+- 規則數上限 256，整個 buffer 上限 64 KB。
+- 字串必須在界內以 NUL 結尾；M2 不接受萬用字元。
+- 未知的旗標位元、未知的 Decision / Mode / RevokeMode 值一律拒絕。
+- `PolicyVersion` 低於目前安裝的版本時拒絕（`STATUS_REVISION_MISMATCH`），除非帶 `USB_BFF_SET_POLICY_FORCE`。
+- 全部通過才以原子方式交換；失敗時舊 policy 完全不變。
+- Control device 的 ACL 僅授予 SYSTEM 與 Administrators。
+- `SET_POLICY` 的完成狀態只代表 policy 已安裝；重新評估與撤銷是非同步的，呼叫端須以 `ENUM_DEVICES` 觀察結果。
 
 ---
 
@@ -1103,6 +1205,8 @@ Classification
     ↓
 Cached Policy
     ↓
+IRP_MN_QUERY_CAPABILITIES
+    ↓
 Allow / Block / Audit
 ```
 
@@ -1120,20 +1224,24 @@ Allow / Block / Audit
 ```text
 Running USB Device
        ↓
-Policy Changed
+Policy Changed (SET_POLICY)
        ↓
-IoInvalidateDeviceState()
+Client re-evaluates, acquires RemoveLock
        ↓
-PNP_DEVICE_DISABLED
+IOCTL_INTERNAL_USB_CYCLE_PORT
        ↓
-SURPRISE_REMOVAL
+Hub re-enumerates with a new PDO
        ↓
-REMOVE_DEVICE
+IRP_MN_QUERY_CAPABILITIES
+       ↓
+HardwareDisabled + NoDisplayInUI
 ```
 
 展示：
 
-> **BFF client 可以對已經運作中的 device 實施 policy revocation。**
+> **BFF client 可以對已經運作中的 device 實施 policy revocation，並以 BFF RemoveLock 保護非同步的撤銷操作。**
+
+注意：撤銷是強制的（等同拔除），解除封鎖需要重新插入裝置。
 
 ---
 
@@ -1153,7 +1261,7 @@ Sample 必須盡量讓 BFF 的核心 public API 在實際情境中出現。
 | `BffDeviceWdmGetDeviceObject()` | WDM access |
 | `BffDeviceWdmGetAttachedDevice()` | Stack access |
 | `BffDeviceWdmGetPhysicalDevice()` | PDO access |
-| `BffDeviceWdmAcquireRemoveLock()` | Async client operation |
+| `BffDeviceWdmAcquireRemoveLock()` | Async client operation (port cycle revoke) |
 | `BffDeviceWdmReleaseRemoveLock()` | Async completion |
 
 這會比單純提供一個 toy example 更能展示 BFF 的 API completeness。

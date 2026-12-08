@@ -28,7 +28,13 @@
     <ClCompile Include="Driver.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="Enforcement.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="Inventory.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="Policy.c">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="Pnp.c">
@@ -52,6 +58,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="..\..\bus-filter-framework\bff\private.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\shared\UsbBffProtocol.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>

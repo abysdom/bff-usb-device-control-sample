@@ -6,15 +6,15 @@ Module Name:
 
 Abstract:
 
-    Minimal M1 console for the USB BFF client driver. It only demonstrates the BFF integration
-    workflow (spec section 23): open the control device, read the device inventory, print it.
-    It is not a DLP UI.
+    Console for observing device inventory and managing the in-memory M2 policy cache.
+    It is not a DLP UI or persistent policy service.
 
 Usage:
 
     UsbDeviceControlConsole.exe            list the inventory once
-    UsbDeviceControlConsole.exe -v         also print interfaces, instance id and container id
+    UsbDeviceControlConsole.exe -v         also print policy, interfaces and device identity
     UsbDeviceControlConsole.exe -w         watch: print again whenever something changes
+    UsbDeviceControlConsole.exe policy set <file> [force] | clear | show
     Options can be combined (-v -w). Must run elevated (the device is limited to SYSTEM and
     Administrators).
 
@@ -29,6 +29,7 @@ Build (Developer Command Prompt):
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
+#include <errno.h>
 
 #include "..\..\shared\UsbBffProtocol.h"
 
@@ -95,10 +96,10 @@ static void FormatFlags(ULONG Flags, WCHAR Out[8])
 // Driver access
 // ---------------------------------------------------------------------------
 
-static HANDLE UsbBffClientDriiver(void)
+static HANDLE UsbBffClientDriver(DWORD Access)
 {
     return CreateFileW(USB_BFF_USER_PATH,
-                       GENERIC_READ,
+                       Access,
                        FILE_SHARE_READ | FILE_SHARE_WRITE,
                        NULL,
                        OPEN_EXISTING,
@@ -127,25 +128,25 @@ static DWORD QueryVersion(HANDLE Device, USB_BFF_VERSION_V1 *Version)
 
 // Reads the whole inventory, growing the buffer when the driver reports more entries than fit.
 // The caller releases *Result with free().
-static DWORD Enumerate(HANDLE Device, PUSB_BFF_ENUM_DEVICES_OUTPUT_V1 *Result)
+static DWORD Enumerate(HANDLE Device, PUSB_BFF_ENUM_DEVICES_OUTPUT_V2 *Result)
 {
-    USB_BFF_ENUM_DEVICES_INPUT_V1 in;
+    USB_BFF_ENUM_DEVICES_INPUT_V2 in;
     DWORD capacity = INITIAL_CAPACITY;
     int attempt;
-    const DWORD header = (DWORD)FIELD_OFFSET(USB_BFF_ENUM_DEVICES_OUTPUT_V1, Entries);
+    const DWORD header = (DWORD)FIELD_OFFSET(USB_BFF_ENUM_DEVICES_OUTPUT_V2, Entries);
 
     *Result = NULL;
 
     ZeroMemory(&in, sizeof(in));
     in.Size = sizeof(in);
-    in.Version = USB_BFF_PROTOCOL_VERSION;
+    in.Version = USB_BFF_STRUCTURE_VERSION_V2;
 
     for (attempt = 0; attempt < MAX_ATTEMPTS; attempt++)
     {
-        DWORD bytes = header + capacity * (DWORD)sizeof(USB_BFF_DEVICE_INFO_V1);
+        DWORD bytes = header + capacity * (DWORD)sizeof(USB_BFF_DEVICE_INFO_V2);
         DWORD returned = 0;
         DWORD err;
-        PUSB_BFF_ENUM_DEVICES_OUTPUT_V1 out = (PUSB_BFF_ENUM_DEVICES_OUTPUT_V1)malloc(bytes);
+        PUSB_BFF_ENUM_DEVICES_OUTPUT_V2 out = (PUSB_BFF_ENUM_DEVICES_OUTPUT_V2)malloc(bytes);
 
         if (out == NULL)
         {
@@ -165,8 +166,8 @@ static DWORD Enumerate(HANDLE Device, PUSB_BFF_ENUM_DEVICES_OUTPUT_V1 *Result)
         // Never trust the reply: check the header and that every entry lies inside the data.
         if (returned < header ||
             out->HeaderSize != header ||
-            out->Version != USB_BFF_PROTOCOL_VERSION ||
-            out->EntrySize != sizeof(USB_BFF_DEVICE_INFO_V1) ||
+            out->Version != USB_BFF_STRUCTURE_VERSION_V2 ||
+            out->EntrySize != sizeof(USB_BFF_DEVICE_INFO_V2) ||
             out->ReturnedCount > capacity ||
             returned < header + out->ReturnedCount * out->EntrySize)
         {
@@ -204,7 +205,71 @@ static void PrintGuid(const GUID *G)
             G->Data4[4], G->Data4[5], G->Data4[6], G->Data4[7]);
 }
 
-static void PrintInventory(const USB_BFF_ENUM_DEVICES_OUTPUT_V1 *Out, BOOL Verbose)
+// Prints a 100 ns system time (FILETIME epoch, UTC), or "-" when it is zero or invalid.
+static void PrintTime100ns(ULONGLONG Time)
+{
+    FILETIME ft;
+    SYSTEMTIME st;
+
+    ft.dwLowDateTime = (DWORD)(Time & 0xffffffffUL);
+    ft.dwHighDateTime = (DWORD)(Time >> 32);
+    if (Time == 0 || !FileTimeToSystemTime(&ft, &st))
+    {
+        wprintf(L"-");
+        return;
+    }
+    wprintf(L"%04u-%02u-%02u %02u:%02u:%02u UTC",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+}
+
+static const WCHAR *DecisionName(ULONG Decision)
+{
+    switch (Decision)
+    {
+    case USB_BFF_DECISION_ALLOW: return L"Allow";
+    case USB_BFF_DECISION_BLOCK: return L"Block";
+    case USB_BFF_DECISION_AUDIT: return L"Audit";
+    default: return L"None";
+    }
+}
+
+static const WCHAR *EnforcementName(ULONG Enforcement)
+{
+    switch (Enforcement)
+    {
+    case USB_BFF_ENFORCEMENT_NOT_ENFORCED: return L"NotEnforced";
+    case USB_BFF_ENFORCEMENT_HW_DISABLED: return L"HwDisabled";
+    case USB_BFF_ENFORCEMENT_REVOKE_REQUESTED: return L"RevokeRequested";
+    case USB_BFF_ENFORCEMENT_REVOKED: return L"Revoked";
+    case USB_BFF_ENFORCEMENT_CALLBACK_FAILED: return L"CallbackFailed";
+    case USB_BFF_ENFORCEMENT_CYCLE_PENDING: return L"CyclePending";
+    case USB_BFF_ENFORCEMENT_CYCLE_FAILED: return L"CycleFailed";
+    default: return L"NotEvaluated";
+    }
+}
+
+static const WCHAR *ReasonName(ULONG Reason)
+{
+    switch (Reason)
+    {
+    case USB_BFF_REASON_NONE: return L"None";
+    case USB_BFF_REASON_RULE: return L"Rule";
+    case USB_BFF_REASON_DEFAULT: return L"Default";
+    case USB_BFF_REASON_NO_POLICY: return L"NoPolicy";
+    case USB_BFF_REASON_PROTECTED: return L"Protected";
+    case USB_BFF_REASON_IDENTITY_UNAVAILABLE: return L"IdentityUnavailable";
+    case USB_BFF_REASON_AUDIT_ONLY: return L"AuditOnly";
+    case USB_BFF_REASON_ENFORCEMENT_OFF: return L"EnforcementOff";
+    default: return L"Unknown";
+    }
+}
+
+static const USB_BFF_DEVICE_INFO_V1 *DeviceV1(const USB_BFF_DEVICE_INFO_V2 *Device)
+{
+    return &Device->V1;
+}
+
+static void PrintInventory(const USB_BFF_ENUM_DEVICES_OUTPUT_V2 *Out, BOOL Verbose)
 {
     ULONG i;
 
@@ -225,7 +290,8 @@ static void PrintInventory(const USB_BFF_ENUM_DEVICES_OUTPUT_V1 *Out, BOOL Verbo
 
     for (i = 0; i < Out->ReturnedCount; i++)
     {
-        const USB_BFF_DEVICE_INFO_V1 *d = &Out->Entries[i];
+        const USB_BFF_DEVICE_INFO_V2 *d2 = &Out->Entries[i];
+        const USB_BFF_DEVICE_INFO_V1 *d = DeviceV1(d2);
         WCHAR flags[8];
         WCHAR vidpid[16];
 
@@ -245,7 +311,24 @@ static void PrintInventory(const USB_BFF_ENUM_DEVICES_OUTPUT_V1 *Out, BOOL Verbo
         if (Verbose)
         {
             ULONG k;
+            WCHAR ruleIndex[16];
 
+            if (d2->RuleIndex == 0xFFFFFFFFUL)
+            {
+                wcscpy_s(ruleIndex, ARRAYSIZE(ruleIndex), L"-");
+            }
+            else
+            {
+                swprintf_s(ruleIndex, ARRAYSIZE(ruleIndex), L"%lu", d2->RuleIndex);
+            }
+
+            wprintf(L"    policy=%ls enforcement=%ls reason=%ls reason-code=%lu rule=%ls restart-required=%ls\n",
+                    DecisionName(d2->Decision),
+                    EnforcementName(d2->Enforcement),
+                    ReasonName(d2->Reason),
+                    d2->ReasonCode,
+                    ruleIndex,
+                    d2->RestartRequired ? L"yes" : L"no");
             wprintf(L"    node=%ls  bcdDevice=%04X  class=%02X/%02X/%02X  composite=%lu\n",
                     NodeName(d->NodeKind), d->BcdDevice,
                     d->DeviceClass, d->DeviceSubClass, d->DeviceProtocol, d->IsComposite);
@@ -271,17 +354,480 @@ static void PrintInventory(const USB_BFF_ENUM_DEVICES_OUTPUT_V1 *Out, BOOL Verbo
 
 // Changes whenever the inventory changes or an identity completes (the latter is computed
 // lazily by the driver and does not bump the generation).
-static ULONG Signature(const USB_BFF_ENUM_DEVICES_OUTPUT_V1 *Out)
+static ULONG Signature(const USB_BFF_ENUM_DEVICES_OUTPUT_V2 *Out)
 {
     ULONG sig = Out->InventoryGeneration;
     ULONG i;
 
     for (i = 0; i < Out->ReturnedCount; i++)
     {
-        sig = sig * 31 + Out->Entries[i].IdentityComplete + Out->Entries[i].IdentityFlags * 7;
+        sig = sig * 31 + Out->Entries[i].V1.IdentityComplete +
+              Out->Entries[i].V1.IdentityFlags * 7 +
+              Out->Entries[i].V1.State * 17 +
+              Out->Entries[i].Decision * 13 + Out->Entries[i].Enforcement +
+              Out->Entries[i].RestartRequired * 19;
     }
 
     return sig;
+}
+
+static WCHAR *Trim(WCHAR *Text)
+{
+    WCHAR *end;
+
+    while (*Text == L' ' || *Text == L'\t' || *Text == L'\r' || *Text == L'\n')
+    {
+        Text++;
+    }
+
+    end = Text + wcslen(Text);
+    while (end > Text && (end[-1] == L' ' || end[-1] == L'\t' ||
+                          end[-1] == L'\r' || end[-1] == L'\n'))
+    {
+        *--end = L'\0';
+    }
+    return Text;
+}
+
+static BOOL ParseNumber(const WCHAR *Text, int Base, ULONG *Value)
+{
+    WCHAR *end;
+    unsigned long value;
+
+    errno = 0;
+    value = wcstoul(Text, &end, Base);
+    if (errno != 0 || end == Text || *end != L'\0' || value > 0xffffffffUL)
+    {
+        return FALSE;
+    }
+    *Value = (ULONG)value;
+    return TRUE;
+}
+
+static BOOL ParseDecision(const WCHAR *Text, ULONG *Decision)
+{
+    if (_wcsicmp(Text, L"allow") == 0) *Decision = USB_BFF_DECISION_ALLOW;
+    else if (_wcsicmp(Text, L"block") == 0) *Decision = USB_BFF_DECISION_BLOCK;
+    else if (_wcsicmp(Text, L"audit") == 0) *Decision = USB_BFF_DECISION_AUDIT;
+    else return FALSE;
+    return TRUE;
+}
+
+static BOOL ParseCategory(const WCHAR *Text, ULONG *Mask)
+{
+    ULONG category;
+
+    if (_wcsicmp(Text, L"massstorage") == 0) category = USB_BFF_CATEGORY_MASS_STORAGE;
+    else if (_wcsicmp(Text, L"hid") == 0) category = USB_BFF_CATEGORY_HID;
+    else if (_wcsicmp(Text, L"audio") == 0) category = USB_BFF_CATEGORY_AUDIO;
+    else if (_wcsicmp(Text, L"network") == 0) category = USB_BFF_CATEGORY_NETWORK;
+    else if (_wcsicmp(Text, L"composite") == 0) category = USB_BFF_CATEGORY_COMPOSITE;
+    else if (_wcsicmp(Text, L"other") == 0) category = USB_BFF_CATEGORY_OTHER;
+    else return FALSE;
+
+    *Mask = 1UL << category;
+    return TRUE;
+}
+
+static BOOL ParseGuid(const WCHAR *Text, GUID *Guid)
+{
+    unsigned long d1;
+    unsigned int d2, d3, d4[8];
+    int fields;
+    const WCHAR *value = Text;
+    WCHAR buffer[64];
+
+    if (*value == L'{')
+    {
+        size_t length = wcslen(value);
+        if (length < 2 || value[length - 1] != L'}' || length >= _countof(buffer))
+        {
+            return FALSE;
+        }
+        wcscpy_s(buffer, _countof(buffer), value + 1);
+        buffer[length - 2] = L'\0';
+        value = buffer;
+    }
+    if (wcslen(value) != 36 ||
+        value[8] != L'-' || value[13] != L'-' ||
+        value[18] != L'-' || value[23] != L'-')
+    {
+        return FALSE;
+    }
+
+    fields = swscanf_s(value,
+                       L"%8lx-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x",
+                       &d1, &d2, &d3,
+                       &d4[0], &d4[1], &d4[2], &d4[3],
+                       &d4[4], &d4[5], &d4[6], &d4[7]);
+    if (fields != 11)
+    {
+        return FALSE;
+    }
+
+    Guid->Data1 = (ULONG)d1;
+    Guid->Data2 = (USHORT)d2;
+    Guid->Data3 = (USHORT)d3;
+    for (fields = 0; fields < 8; fields++)
+    {
+        Guid->Data4[fields] = (UCHAR)d4[fields];
+    }
+    return TRUE;
+}
+
+static DWORD ParsePolicyRule(WCHAR *Line, PUSB_BFF_POLICY_RULE_V2 Rule)
+{
+    WCHAR *context = NULL;
+    WCHAR *token;
+    BOOL haveDecision = FALSE;
+
+    ZeroMemory(Rule, sizeof(*Rule));
+    Rule->Size = sizeof(*Rule);
+    Rule->Decision = USB_BFF_DECISION_ALLOW;
+
+    token = wcstok_s(Line, L" \t", &context);
+    while ((token = wcstok_s(NULL, L" \t", &context)) != NULL)
+    {
+        WCHAR *equals = wcschr(token, L'=');
+        WCHAR *key;
+        WCHAR *value;
+        ULONG number;
+
+        if (equals == NULL)
+        {
+            return ERROR_INVALID_DATA;
+        }
+        *equals = L'\0';
+        key = token;
+        value = equals + 1;
+
+        if (_wcsicmp(key, L"priority") == 0)
+        {
+            if (!ParseNumber(value, 10, &Rule->Priority)) return ERROR_INVALID_DATA;
+        }
+        else if (_wcsicmp(key, L"vid") == 0)
+        {
+            if (!ParseNumber(value, 16, &number) || number > 0xffff) return ERROR_INVALID_DATA;
+            Rule->VID = (USHORT)number;
+            Rule->MatchFlags |= USB_BFF_MATCH_VID;
+        }
+        else if (_wcsicmp(key, L"pid") == 0)
+        {
+            if (!ParseNumber(value, 16, &number) || number > 0xffff) return ERROR_INVALID_DATA;
+            Rule->PID = (USHORT)number;
+            Rule->MatchFlags |= USB_BFF_MATCH_PID;
+        }
+        else if (_wcsicmp(key, L"serial") == 0)
+        {
+            if (wcslen(value) == 0 || wcslen(value) >= USB_BFF_MAX_RULE_SERIAL) return ERROR_INVALID_DATA;
+            wcscpy_s(Rule->Serial, _countof(Rule->Serial), value);
+            Rule->MatchFlags |= USB_BFF_MATCH_SERIAL;
+        }
+        else if (_wcsicmp(key, L"category") == 0)
+        {
+            if (!ParseCategory(value, &Rule->CategoryMask)) return ERROR_INVALID_DATA;
+            Rule->MatchFlags |= USB_BFF_MATCH_CATEGORY;
+        }
+        else if (_wcsicmp(key, L"interface") == 0 || _wcsicmp(key, L"interfacecategory") == 0)
+        {
+            if (!ParseCategory(value, &Rule->InterfaceCategoryMask)) return ERROR_INVALID_DATA;
+            Rule->MatchFlags |= USB_BFF_MATCH_INTERFACE_CATEGORY;
+        }
+        else if (_wcsicmp(key, L"container") == 0)
+        {
+            if (!ParseGuid(value, &Rule->ContainerId)) return ERROR_INVALID_DATA;
+            Rule->MatchFlags |= USB_BFF_MATCH_CONTAINER;
+        }
+        else if (_wcsicmp(key, L"decision") == 0)
+        {
+            if (!ParseDecision(value, &Rule->Decision)) return ERROR_INVALID_DATA;
+            haveDecision = TRUE;
+        }
+        else if (_wcsicmp(key, L"reason") == 0)
+        {
+            if (!ParseNumber(value, 10, &Rule->ReasonCode)) return ERROR_INVALID_DATA;
+        }
+        else if (_wcsicmp(key, L"override") == 0 && _wcsicmp(value, L"protected") == 0)
+        {
+            Rule->RuleFlags |= USB_BFF_RULE_OVERRIDE_PROTECTED;
+        }
+        else
+        {
+            return ERROR_INVALID_DATA;
+        }
+    }
+
+    return Rule->MatchFlags != 0 && haveDecision ? ERROR_SUCCESS : ERROR_INVALID_DATA;
+}
+
+static DWORD LoadPolicyFile(const WCHAR *Path, PVOID *Buffer, DWORD *BufferSize)
+{
+    FILE *file = NULL;
+    WCHAR line[512];
+    PUSB_BFF_POLICY_HEADER_V2 policy;
+    DWORD count = 0;
+    DWORD lineNumber = 0;
+    DWORD result = ERROR_SUCCESS;
+    SIZE_T capacity = FIELD_OFFSET(USB_BFF_POLICY_HEADER_V2, Rules) +
+                      USB_BFF_MAX_RULES * sizeof(USB_BFF_POLICY_RULE_V2);
+    errno_t openError;
+
+    *Buffer = NULL;
+    *BufferSize = 0;
+    openError = _wfopen_s(&file, Path, L"rt");
+    if (openError != 0 || file == NULL)
+    {
+        return openError == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED;
+    }
+
+    policy = (PUSB_BFF_POLICY_HEADER_V2)calloc(1, capacity);
+    if (policy == NULL)
+    {
+        fclose(file);
+        return ERROR_OUTOFMEMORY;
+    }
+    policy->Version = USB_BFF_STRUCTURE_VERSION_V2;
+    policy->Mode = USB_BFF_MODE_ENFORCE;
+    policy->DefaultDecision = USB_BFF_DECISION_ALLOW;
+    policy->IdentityUnavailableDecision = USB_BFF_DECISION_ALLOW;
+    policy->RevokeMode = USB_BFF_REVOKE_CYCLE_PORT;
+    policy->CompositeBlockAction = USB_BFF_COMPOSITE_FAIL_CALLBACK;
+    policy->HideBlockedDevices = 1;
+
+    while (fgetws(line, _countof(line), file) != NULL)
+    {
+        WCHAR *text = Trim(line);
+        WCHAR *equals;
+        lineNumber++;
+
+        if (*text == L'\0' || *text == L'#' || *text == L';')
+        {
+            continue;
+        }
+        if (_wcsnicmp(text, L"rule ", 5) == 0)
+        {
+            if (count == USB_BFF_MAX_RULES)
+            {
+                result = ERROR_BUFFER_OVERFLOW;
+                break;
+            }
+            result = ParsePolicyRule(text, &policy->Rules[count]);
+            if (result != ERROR_SUCCESS) break;
+            count++;
+            continue;
+        }
+
+        equals = wcschr(text, L'=');
+        if (equals == NULL)
+        {
+            result = ERROR_INVALID_DATA;
+            break;
+        }
+        *equals = L'\0';
+        text = Trim(text);
+        equals = Trim(equals + 1);
+
+        if (_wcsicmp(text, L"mode") == 0)
+        {
+            if (_wcsicmp(equals, L"enforce") == 0) policy->Mode = USB_BFF_MODE_ENFORCE;
+            else if (_wcsicmp(equals, L"audit") == 0) policy->Mode = USB_BFF_MODE_AUDIT_ONLY;
+            else result = ERROR_INVALID_DATA;
+        }
+        else if (_wcsicmp(text, L"default") == 0)
+        {
+            if (!ParseDecision(equals, &policy->DefaultDecision)) result = ERROR_INVALID_DATA;
+        }
+        else if (_wcsicmp(text, L"identityunavailable") == 0)
+        {
+            if (!ParseDecision(equals, &policy->IdentityUnavailableDecision)) result = ERROR_INVALID_DATA;
+        }
+        else if (_wcsicmp(text, L"id") == 0)
+        {
+            if (!ParseGuid(equals, &policy->PolicyId)) result = ERROR_INVALID_DATA;
+        }
+        else if (_wcsicmp(text, L"version") == 0)
+        {
+            if (!ParseNumber(equals, 10, &policy->PolicyVersion)) result = ERROR_INVALID_DATA;
+        }
+        else if (_wcsicmp(text, L"revoke") == 0)
+        {
+            if (_wcsicmp(equals, L"cycleport") == 0) policy->RevokeMode = USB_BFF_REVOKE_CYCLE_PORT;
+            else if (_wcsicmp(equals, L"disable") == 0) policy->RevokeMode = USB_BFF_REVOKE_DISABLE;
+            else if (_wcsicmp(equals, L"failed") == 0) policy->RevokeMode = USB_BFF_REVOKE_FAILED;
+            else result = ERROR_INVALID_DATA;
+        }
+        else if (_wcsicmp(text, L"composite") == 0)
+        {
+            if (_wcsicmp(equals, L"failcallback") == 0) policy->CompositeBlockAction = USB_BFF_COMPOSITE_FAIL_CALLBACK;
+            else if (_wcsicmp(equals, L"revoke") == 0) policy->CompositeBlockAction = USB_BFF_COMPOSITE_REVOKE;
+            else result = ERROR_INVALID_DATA;
+        }
+        else if (_wcsicmp(text, L"hide") == 0)
+        {
+            if (_wcsicmp(equals, L"yes") == 0) policy->HideBlockedDevices = 1;
+            else if (_wcsicmp(equals, L"no") == 0) policy->HideBlockedDevices = 0;
+            else result = ERROR_INVALID_DATA;
+        }
+        else
+        {
+            result = ERROR_INVALID_DATA;
+        }
+
+        if (result != ERROR_SUCCESS)
+        {
+            break;
+        }
+    }
+
+    if (result == ERROR_SUCCESS && ferror(file))
+    {
+        result = ERROR_READ_FAULT;
+    }
+    fclose(file);
+
+    if (result != ERROR_SUCCESS)
+    {
+        fwprintf(stderr, L"Invalid policy file at line %lu.\n", lineNumber);
+        free(policy);
+        return result;
+    }
+
+    policy->RuleCount = count;
+    policy->Size = (ULONG)(FIELD_OFFSET(USB_BFF_POLICY_HEADER_V2, Rules) +
+                           count * sizeof(USB_BFF_POLICY_RULE_V2));
+    *Buffer = policy;
+    *BufferSize = policy->Size;
+    return ERROR_SUCCESS;
+}
+
+static int RunPolicyCommand(int argc, WCHAR **argv)
+{
+    HANDLE device;
+    DWORD error;
+
+    if ((argc == 4 || argc == 5) && _wcsicmp(argv[2], L"set") == 0)
+    {
+        PVOID policy;
+        DWORD policySize;
+        DWORD returned = 0;
+        BOOL force = FALSE;
+
+        if (argc == 5)
+        {
+            if (_wcsicmp(argv[4], L"force") != 0)
+            {
+                wprintf(L"Usage: UsbDeviceControlConsole policy set <file> [force] | clear | show\n");
+                return 2;
+            }
+            force = TRUE;
+        }
+
+        error = LoadPolicyFile(argv[3], &policy, &policySize);
+        if (error != ERROR_SUCCESS)
+        {
+            wprintf(L"Cannot load policy file (error %lu).\n", error);
+            return 1;
+        }
+
+        if (force)
+        {
+            ((PUSB_BFF_POLICY_HEADER_V2)policy)->Flags |= USB_BFF_SET_POLICY_FORCE;
+        }
+
+        device = UsbBffClientDriver(GENERIC_READ | GENERIC_WRITE);
+        if (device == INVALID_HANDLE_VALUE)
+        {
+            error = GetLastError();
+            free(policy);
+            wprintf(L"Cannot open driver for policy update (error %lu).\n", error);
+            return 1;
+        }
+        if (!DeviceIoControl(device, IOCTL_USB_BFF_SET_POLICY, policy, policySize,
+                            NULL, 0, &returned, NULL))
+        {
+            error = GetLastError();
+            wprintf(L"SET_POLICY failed (error %lu).%ls\n", error,
+                    error == ERROR_REVISION_MISMATCH ?
+                        L" The policy version is lower than the installed one; use 'force'." : L"");
+            free(policy);
+            CloseHandle(device);
+            return 1;
+        }
+        free(policy);
+        CloseHandle(device);
+        wprintf(L"Policy installed. Enforcement results are asynchronous; use -v to inspect devices.\n");
+        return 0;
+    }
+
+    if (argc == 3 && _wcsicmp(argv[2], L"clear") == 0)
+    {
+        DWORD returned = 0;
+        device = UsbBffClientDriver(GENERIC_READ | GENERIC_WRITE);
+        if (device == INVALID_HANDLE_VALUE)
+        {
+            wprintf(L"Cannot open driver for policy update (error %lu).\n", GetLastError());
+            return 1;
+        }
+        if (!DeviceIoControl(device, IOCTL_USB_BFF_REMOVE_POLICY, NULL, 0,
+                            NULL, 0, &returned, NULL))
+        {
+            error = GetLastError();
+            wprintf(L"REMOVE_POLICY failed (error %lu).\n", error);
+            CloseHandle(device);
+            return 1;
+        }
+        CloseHandle(device);
+        wprintf(L"Policy removed.\n");
+        return 0;
+    }
+
+    if (argc == 3 && _wcsicmp(argv[2], L"show") == 0)
+    {
+        USB_BFF_POLICY_SUMMARY_V2 summary;
+        DWORD returned = 0;
+
+        device = UsbBffClientDriver(GENERIC_READ);
+        if (device == INVALID_HANDLE_VALUE)
+        {
+            wprintf(L"Cannot open driver (error %lu).\n", GetLastError());
+            return 1;
+        }
+        ZeroMemory(&summary, sizeof(summary));
+        if (!DeviceIoControl(device, IOCTL_USB_BFF_GET_POLICY, NULL, 0,
+                            &summary, sizeof(summary), &returned, NULL))
+        {
+            error = GetLastError();
+            wprintf(L"GET_POLICY failed (error %lu).\n", error);
+            CloseHandle(device);
+            return 1;
+        }
+        CloseHandle(device);
+        if (returned != sizeof(summary) || summary.Size != sizeof(summary) ||
+            summary.Version != USB_BFF_STRUCTURE_VERSION_V2)
+        {
+            wprintf(L"GET_POLICY returned invalid data.\n");
+            return 1;
+        }
+        if (!summary.Present)
+        {
+            wprintf(L"No policy installed.\n");
+        }
+        else
+        {
+            wprintf(L"Policy version %lu, mode %ls, rules %lu, id=",
+                    summary.PolicyVersion,
+                    summary.Mode == USB_BFF_MODE_ENFORCE ? L"enforce" : L"audit",
+                    summary.RuleCount);
+            PrintGuid(&summary.PolicyId);
+            wprintf(L", effective=");
+            PrintTime100ns(summary.EffectiveTime100ns);
+            wprintf(L"\n");
+        }
+        return 0;
+    }
+
+    wprintf(L"Usage: UsbDeviceControlConsole policy set <file> [force] | clear | show\n");
+    return 2;
 }
 
 // ---------------------------------------------------------------------------
@@ -291,8 +837,9 @@ static ULONG Signature(const USB_BFF_ENUM_DEVICES_OUTPUT_V1 *Out)
 static void Usage(void)
 {
     wprintf(L"Usage: UsbDeviceControlConsole [-v] [-w]\n"
-            L"  -v  verbose (interfaces, instance id, container id)\n"
-            L"  -w  watch for changes (Ctrl+C to stop)\n");
+            L"  -v  verbose (policy, interfaces, instance id, container id)\n"
+            L"  -w  watch for changes (Ctrl+C to stop)\n"
+            L"  policy set <file> [force] | clear | show\n");
 }
 
 int wmain(int argc, wchar_t **argv)
@@ -306,6 +853,11 @@ int wmain(int argc, wchar_t **argv)
     BOOL first = TRUE;
     int i;
 
+    if (argc > 1 && _wcsicmp(argv[1], L"policy") == 0)
+    {
+        return RunPolicyCommand(argc, argv);
+    }
+
     for (i = 1; i < argc; i++)
     {
         if (_wcsicmp(argv[i], L"-v") == 0)      verbose = TRUE;
@@ -317,7 +869,7 @@ int wmain(int argc, wchar_t **argv)
         }
     }
 
-    device = UsbBffClientDriiver();
+    device = UsbBffClientDriver(GENERIC_READ);
     if (device == INVALID_HANDLE_VALUE)
     {
         err = GetLastError();
@@ -348,7 +900,7 @@ int wmain(int argc, wchar_t **argv)
 
     for (;;)
     {
-        PUSB_BFF_ENUM_DEVICES_OUTPUT_V1 out = NULL;
+        PUSB_BFF_ENUM_DEVICES_OUTPUT_V2 out = NULL;
 
         err = Enumerate(device, &out);
         if (err != ERROR_SUCCESS)

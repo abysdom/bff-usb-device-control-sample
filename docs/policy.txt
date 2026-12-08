@@ -1,0 +1,10 @@
+mode=enforce
+default=allow
+id={485967B4-13A6-40D8-ACFC-5F01BB37DAC9}
+version=2
+revoke=cycleport
+composite=failcallback
+hide=yes
+rule priority=0 vid=0480 pid=a007 decision=allow reason=2
+rule priority=10 category=massstorage decision=block reason=1
+#rule priority=20 vid=8564 pid=1000 decision=allow reason=2

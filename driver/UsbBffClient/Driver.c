@@ -24,12 +24,16 @@ Environment:
 // USB_BUS_INTERFACE_USBC_CONFIGURATION_GUID, which Pnp.c uses). Must precede the header.
 #include <initguid.h>
 #include "UsbBffClient.h"
+#include "..\..\shared\UsbBffProtocol.h"
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD UsbBffEvtDeviceAdd;
+static EVT_WDF_DRIVER_UNLOAD UsbBffEvtDriverUnload;
 
 BOOLEAN UsbBffEnableCompositeCallback = TRUE;
 BOOLEAN UsbBffEnableHubIdInjection = TRUE;
+BOOLEAN UsbBffEnableEnforcement = TRUE;
+ULONG UsbBffNoPolicyDecision = USB_BFF_DECISION_ALLOW;
 
 // Declared before the alloc_text pragma, which requires a prior declaration.
 static VOID UsbBffReadSettings(_In_ WDFDRIVER Driver);
@@ -40,6 +44,7 @@ static VOID UsbBffReadFlag(_In_ WDFKEY Key, _In_ PCUNICODE_STRING Name, _Inout_ 
 #pragma alloc_text(INIT, UsbBffReadSettings)
 #pragma alloc_text(INIT, UsbBffReadFlag)
 #pragma alloc_text(PAGE, UsbBffEvtDeviceAdd)
+#pragma alloc_text(PAGE, UsbBffEvtDriverUnload)
 #endif
 
 // Reads one optional DWORD setting; a missing value leaves *Setting unchanged.
@@ -66,21 +71,50 @@ UsbBffReadSettings(
 {
     DECLARE_CONST_UNICODE_STRING(compositeName, L"EnableCompositeCallback");
     DECLARE_CONST_UNICODE_STRING(injectionName, L"EnableHubIdInjection");
+    DECLARE_CONST_UNICODE_STRING(enforcementName, L"EnableEnforcement");
+    DECLARE_CONST_UNICODE_STRING(noPolicyName, L"NoPolicyDecision");
     WDFKEY key;
+    ULONG noPolicy = 0;
 
     UsbBffEnableCompositeCallback = TRUE;
     UsbBffEnableHubIdInjection = TRUE;
+    UsbBffEnableEnforcement = TRUE;
+    UsbBffNoPolicyDecision = USB_BFF_DECISION_ALLOW;
 
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key)))
     {
         UsbBffReadFlag(key, &compositeName, &UsbBffEnableCompositeCallback);
         UsbBffReadFlag(key, &injectionName, &UsbBffEnableHubIdInjection);
+        UsbBffReadFlag(key, &enforcementName, &UsbBffEnableEnforcement);
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &noPolicyName, &noPolicy)) &&
+            (noPolicy == USB_BFF_DECISION_ALLOW || noPolicy == USB_BFF_DECISION_AUDIT))
+        {
+            UsbBffNoPolicyDecision = noPolicy;
+        }
         WdfRegistryClose(key);
     }
 
-    USBBFF_LOG(("%s: composite callback %s, hub id injection %s\n", __FUNCTION__,
+    USBBFF_LOG(("%s: composite callback %s, hub id injection %s, enforcement %s, no-policy decision %lu\n",
+                __FUNCTION__,
                 UsbBffEnableCompositeCallback ? "enabled" : "disabled",
-                UsbBffEnableHubIdInjection ? "enabled" : "disabled"));
+                UsbBffEnableHubIdInjection ? "enabled" : "disabled",
+                UsbBffEnableEnforcement ? "enabled" : "disabled",
+                UsbBffNoPolicyDecision));
+}
+
+_Use_decl_annotations_
+static
+VOID
+UsbBffEvtDriverUnload(
+    WDFDRIVER Driver
+    )
+{
+    UNREFERENCED_PARAMETER(Driver);
+
+    PAGED_CODE();
+
+    // The installed policy is the only pool allocation that outlives the child devices.
+    UsbBffPolicyRemove();
 }
 
 _Use_decl_annotations_
@@ -113,8 +147,13 @@ DriverEntry(
     initData.PnPMinorFunction[IRP_MN_SURPRISE_REMOVAL] = UsbBffPnpSurpriseRemoval;
     initData.PnPMinorFunction[IRP_MN_QUERY_INTERFACE] = UsbBffPnpQueryInterface;
     initData.PnPMinorFunction[IRP_MN_QUERY_ID] = UsbBffPnpQueryId;
+    initData.PnPMinorFunction[IRP_MN_QUERY_CAPABILITIES] = UsbBffPnpQueryCapabilities;
+    initData.PnPMinorFunction[IRP_MN_QUERY_PNP_DEVICE_STATE] = UsbBffPnpQueryPnpDeviceState;
+    initData.PnPMinorFunction[IRP_MN_QUERY_REMOVE_DEVICE] = UsbBffPnpQueryRemoveDevice;
+    initData.PnPMinorFunction[IRP_MN_CANCEL_REMOVE_DEVICE] = UsbBffPnpCancelRemoveDevice;
 
     WDF_DRIVER_CONFIG_INIT(&config, UsbBffEvtDeviceAdd);
+    config.EvtDriverUnload = UsbBffEvtDriverUnload;
 
     status = WdfDriverCreate(DriverObject,
                              RegistryPath,
@@ -134,6 +173,13 @@ DriverEntry(
     if (!NT_SUCCESS(status))
     {
         USBBFF_LOG(("%s: inventory initialization failed: %x\n", __FUNCTION__, status));
+        return status;
+    }
+
+    status = UsbBffPolicyInitialize(driver);
+    if (!NT_SUCCESS(status))
+    {
+        USBBFF_LOG(("%s: policy initialization failed: %x\n", __FUNCTION__, status));
         return status;
     }
 

@@ -74,8 +74,12 @@ AddReg        = UsbBff_Service_AddReg
 ; value changed by an administrator survives a reinstall or an update.
 ; EnableCompositeCallback: 0 = do not offer the composite configuration interface (Path B).
 ; EnableHubIdInjection:    0 = never modify the compatible ids of hub children.
+; EnableEnforcement:       0 = audit only; never block or revoke devices.
+; NoPolicyDecision:        1 = Allow (fail-open), 2 = Audit when no policy is installed.
 HKR,Parameters,EnableCompositeCallback,0x00010003,1
 HKR,Parameters,EnableHubIdInjection,0x00010003,1
+HKR,Parameters,EnableEnforcement,0x00010003,1
+HKR,Parameters,NoPolicyDecision,0x00010003,1
 
 [UsbBff_Install.NT.Wdf]
 KmdfService = UsbBffClient, UsbBff_wdfsect

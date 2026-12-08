@@ -6,12 +6,14 @@ Module Name:
 
 Abstract:
 
-    Minimal read-only control device (M1) so that the inventory can be observed from user mode.
+    Versioned control device for inventory and policy management.
 
       IOCTL_USB_BFF_GET_VERSION
-      IOCTL_USB_BFF_ENUM_DEVICES
-
-    The remaining IOCTLs of spec section 20 (policy, events, ...) belong to M2/M3.
+      IOCTL_USB_BFF_GET_CAPABILITIES
+      IOCTL_USB_BFF_ENUM_DEVICES (V1 and V2)
+      IOCTL_USB_BFF_GET_POLICY
+      IOCTL_USB_BFF_SET_POLICY
+      IOCTL_USB_BFF_REMOVE_POLICY
 
 Security:
 
@@ -23,6 +25,15 @@ Environment:
 
     Kernel mode. The device and its queue run at PASSIVE_LEVEL because the inventory uses a
     wait lock.
+
+Known risk (BFF coupling):
+
+    BffInitialize replaces every entry of the driver object's MajorFunction table with
+    BffDispatchAny, so IRPs for this WDF control device are dispatched there too.
+    BffDispatchAny checks DeviceObject->Size against the size of the BFF device extension
+    before it reads the signature, which narrows the window. Whether Size always covers the
+    allocated extension of a KMDF control device has not been verified. No fault has been
+    observed in testing.
 
 --*/
 
@@ -36,6 +47,7 @@ Environment:
 // The protocol header and the kernel types must agree.
 C_ASSERT(USB_BFF_MAX_STRING == USBBFF_MAX_STRING);
 C_ASSERT(USB_BFF_MAX_INTERFACES == USBBFF_MAX_IFACES);
+C_ASSERT((ULONG)UsbBffReasonNone == USB_BFF_REASON_NONE);
 C_ASSERT((ULONG)UsbBffNodeUnknown == USB_BFF_NODE_UNKNOWN);
 C_ASSERT((ULONG)UsbBffNodeRootHub == USB_BFF_NODE_ROOT_HUB);
 C_ASSERT((ULONG)UsbBffNodeHub == USB_BFF_NODE_HUB);
@@ -52,10 +64,30 @@ C_ASSERT((ULONG)UsbBffStateIdentityPending == USB_BFF_STATE_IDENTITY_PENDING);
 C_ASSERT((ULONG)UsbBffStateIdentityReady == USB_BFF_STATE_IDENTITY_READY);
 C_ASSERT((ULONG)UsbBffStateStarted == USB_BFF_STATE_STARTED);
 C_ASSERT((ULONG)UsbBffStateRemoved == USB_BFF_STATE_REMOVED);
+C_ASSERT((ULONG)UsbBffDecisionAllow == USB_BFF_DECISION_ALLOW);
+C_ASSERT((ULONG)UsbBffDecisionBlock == USB_BFF_DECISION_BLOCK);
+C_ASSERT((ULONG)UsbBffDecisionAudit == USB_BFF_DECISION_AUDIT);
+C_ASSERT((ULONG)UsbBffReasonRule == USB_BFF_REASON_RULE);
+C_ASSERT((ULONG)UsbBffReasonDefault == USB_BFF_REASON_DEFAULT);
+C_ASSERT((ULONG)UsbBffReasonNoPolicy == USB_BFF_REASON_NO_POLICY);
+C_ASSERT((ULONG)UsbBffReasonProtected == USB_BFF_REASON_PROTECTED);
+C_ASSERT((ULONG)UsbBffReasonIdentityUnavailable == USB_BFF_REASON_IDENTITY_UNAVAILABLE);
+C_ASSERT((ULONG)UsbBffReasonAuditOnly == USB_BFF_REASON_AUDIT_ONLY);
+C_ASSERT((ULONG)UsbBffReasonEnforcementOff == USB_BFF_REASON_ENFORCEMENT_OFF);
+C_ASSERT((ULONG)UsbBffEnforcementNotEnforced == USB_BFF_ENFORCEMENT_NOT_ENFORCED);
+C_ASSERT((ULONG)UsbBffEnforcementHwDisabled == USB_BFF_ENFORCEMENT_HW_DISABLED);
+C_ASSERT((ULONG)UsbBffEnforcementRevokeRequested == USB_BFF_ENFORCEMENT_REVOKE_REQUESTED);
+C_ASSERT((ULONG)UsbBffEnforcementRevoked == USB_BFF_ENFORCEMENT_REVOKED);
+C_ASSERT((ULONG)UsbBffEnforcementCallbackFailed == USB_BFF_ENFORCEMENT_CALLBACK_FAILED);
+C_ASSERT((ULONG)UsbBffEnforcementCyclePending == USB_BFF_ENFORCEMENT_CYCLE_PENDING);
+C_ASSERT((ULONG)UsbBffEnforcementNotEvaluated == USB_BFF_ENFORCEMENT_NOT_EVALUATED);
+C_ASSERT((ULONG)UsbBffEnforcementCycleFailed == USB_BFF_ENFORCEMENT_CYCLE_FAILED);
 C_ASSERT(USBBFF_ID_SRC_HUB_CONFIG_INFO == USB_BFF_ID_SRC_HUB_CONFIG_INFO);
 C_ASSERT(USBBFF_ID_SRC_DESCRIPTORS == USB_BFF_ID_SRC_DESCRIPTORS);
 C_ASSERT(USBBFF_ID_SRC_DEVICE_PROPERTIES == USB_BFF_ID_SRC_DEVICE_PROPERTIES);
 C_ASSERT(USBBFF_ID_DESCRIPTORS_UNAVAILABLE == USB_BFF_ID_DESCRIPTORS_UNAVAILABLE);
+C_ASSERT(FIELD_OFFSET(USB_BFF_POLICY_HEADER_V2, Rules) +
+         USB_BFF_MAX_RULES * sizeof(USB_BFF_POLICY_RULE_V2) <= USB_BFF_MAX_POLICY_SIZE);
 
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL UsbBffEvtControlIoDeviceControl;
 
@@ -135,6 +167,24 @@ UsbBffpToWire(
     UsbBffpCopyString(D->LocationInfo, S->Connection.LocationInfo);
 }
 
+static VOID
+UsbBffpToWireV2(
+    _In_ const USBBFF_DEVICE_SNAPSHOT *S,
+    _Out_ PUSB_BFF_DEVICE_INFO_V2 D
+    )
+{
+    UsbBffpToWire(S, &D->V1);
+    D->Decision = (ULONG)S->Decision;
+    D->Enforcement = (ULONG)S->Enforcement;
+    D->Reason = S->Reason;
+    D->ReasonCode = S->ReasonCode;
+    D->PolicyId = S->PolicyId;
+    D->PolicyVersion = S->PolicyVersion;
+    D->RuleIndex = S->RuleIndex;
+    D->DecisionTime100ns = S->DecisionTime100ns;
+    D->RestartRequired = S->RestartRequired ? 1 : 0;
+}
+
 // ---------------------------------------------------------------------------
 // IOCTL handlers
 // ---------------------------------------------------------------------------
@@ -158,7 +208,7 @@ UsbBffpGetVersion(
 
     RtlZeroMemory(out, sizeof(*out));
     out->Size = sizeof(*out);
-    out->Version = USB_BFF_PROTOCOL_VERSION;
+    out->Version = USB_BFF_STRUCTURE_VERSION_V1;
     out->ProtocolVersion = USB_BFF_PROTOCOL_VERSION;
     out->DriverVersionMajor = USBBFF_DRIVER_VERSION_MAJOR;
     out->DriverVersionMinor = USBBFF_DRIVER_VERSION_MINOR;
@@ -169,21 +219,114 @@ UsbBffpGetVersion(
 }
 
 static NTSTATUS
+UsbBffpGetCapabilities(
+    _In_ WDFREQUEST Request,
+    _Out_ PULONG_PTR Information
+    )
+{
+    PUSB_BFF_CAPABILITIES_V2 out;
+    NTSTATUS status;
+
+    *Information = 0;
+    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+
+    RtlZeroMemory(out, sizeof(*out));
+    out->Size = sizeof(*out);
+    out->Version = USB_BFF_STRUCTURE_VERSION_V2;
+    out->ProtocolVersion = USB_BFF_PROTOCOL_VERSION;
+    out->MaxRules = USB_BFF_MAX_RULES;
+    out->MaxPolicySize = USB_BFF_MAX_POLICY_SIZE;
+    out->SupportedMatchFlags = USB_BFF_MATCH_ALL;
+    out->EnableEnforcement = UsbBffEnableEnforcement ? 1 : 0;
+    *Information = sizeof(*out);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+UsbBffpGetPolicy(
+    _In_ WDFREQUEST Request,
+    _Out_ PULONG_PTR Information
+    )
+{
+    PUSB_BFF_POLICY_SUMMARY_V2 out;
+    NTSTATUS status;
+
+    *Information = 0;
+    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+
+    UsbBffPolicyGetSummary(out);
+    *Information = sizeof(*out);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+UsbBffpSetPolicy(
+    _In_ WDFREQUEST Request
+    )
+{
+    PVOID input;
+    size_t inputLength;
+    NTSTATUS status;
+
+    status = WdfRequestRetrieveInputBuffer(
+        Request,
+        FIELD_OFFSET(USB_BFF_POLICY_HEADER_V2, Rules),
+        &input,
+        &inputLength);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+    if (inputLength > MAXULONG)
+    {
+        return STATUS_INVALID_BUFFER_SIZE;
+    }
+
+    status = UsbBffPolicySet(input, (ULONG)inputLength);
+    if (NT_SUCCESS(status))
+    {
+        UsbBffInventoryReevaluateAll();
+    }
+    return status;
+}
+
+static NTSTATUS
+UsbBffpRemovePolicy(
+    VOID
+    )
+{
+    UsbBffPolicyRemove();
+    UsbBffInventoryReevaluateAll();
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 UsbBffpEnumDevices(
     _In_ WDFREQUEST     Request,
     _Out_ PULONG_PTR    Information
     )
 {
     PUSB_BFF_ENUM_DEVICES_INPUT_V1 in;
-    PUSB_BFF_ENUM_DEVICES_OUTPUT_V1 out;
+    PUSB_BFF_ENUM_DEVICES_OUTPUT_V1 outV1;
+    PUSB_BFF_ENUM_DEVICES_OUTPUT_V2 outV2;
     size_t outLen = 0;
-    const size_t headerSize = FIELD_OFFSET(USB_BFF_ENUM_DEVICES_OUTPUT_V1, Entries);
+    size_t headerSize;
+    size_t entrySize;
     PUSBBFF_DEVICE_SNAPSHOT snaps = NULL;
     ULONG capacity;
     ULONG copied = 0;
     ULONG total = 0;
     ULONG generation = 0;
     ULONG i;
+    ULONG version;
     NTSTATUS status;
     NTSTATUS enumStatus;
 
@@ -204,20 +347,29 @@ UsbBffpEnumDevices(
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (in->Version != USB_BFF_PROTOCOL_VERSION)
+    if (in->Version != USB_BFF_STRUCTURE_VERSION_V1 &&
+        in->Version != USB_BFF_STRUCTURE_VERSION_V2)
     {
         return STATUS_REVISION_MISMATCH;
     }
 
-    status = WdfRequestRetrieveOutputBuffer(Request, headerSize, (PVOID *)&out, &outLen);
+    version = in->Version;
+    headerSize = version == USB_BFF_STRUCTURE_VERSION_V1 ?
+        FIELD_OFFSET(USB_BFF_ENUM_DEVICES_OUTPUT_V1, Entries) :
+        FIELD_OFFSET(USB_BFF_ENUM_DEVICES_OUTPUT_V2, Entries);
+    entrySize = version == USB_BFF_STRUCTURE_VERSION_V1 ?
+        sizeof(USB_BFF_DEVICE_INFO_V1) : sizeof(USB_BFF_DEVICE_INFO_V2);
+
+    status = WdfRequestRetrieveOutputBuffer(Request, headerSize, (PVOID *)&outV1, &outLen);
     if (!NT_SUCCESS(status))
     {
         return status;      // STATUS_BUFFER_TOO_SMALL
     }
+    outV2 = (PUSB_BFF_ENUM_DEVICES_OUTPUT_V2)outV1;
 
     // From here on "in" must not be used: it aliases "out".
 
-    capacity = (ULONG)((outLen - headerSize) / sizeof(USB_BFF_DEVICE_INFO_V1));
+    capacity = (ULONG)((outLen - headerSize) / entrySize);
     if (capacity > USB_BFF_MAX_ENUM_ENTRIES)
     {
         capacity = USB_BFF_MAX_ENUM_ENTRIES;
@@ -246,17 +398,33 @@ UsbBffpEnumDevices(
 
     enumStatus = UsbBffInventorySnapshot(snaps, capacity, &copied, &total, &generation);
 
-    RtlZeroMemory(out, headerSize);
-    out->HeaderSize = (ULONG)headerSize;
-    out->Version = USB_BFF_PROTOCOL_VERSION;
-    out->TotalCount = total;
-    out->ReturnedCount = copied;
-    out->InventoryGeneration = generation;
-    out->EntrySize = sizeof(USB_BFF_DEVICE_INFO_V1);
-
-    for (i = 0; i < copied; i++)
+    if (version == USB_BFF_STRUCTURE_VERSION_V1)
     {
-        UsbBffpToWire(&snaps[i], &out->Entries[i]);
+        RtlZeroMemory(outV1, headerSize);
+        outV1->HeaderSize = (ULONG)headerSize;
+        outV1->Version = USB_BFF_STRUCTURE_VERSION_V1;
+        outV1->TotalCount = total;
+        outV1->ReturnedCount = copied;
+        outV1->InventoryGeneration = generation;
+        outV1->EntrySize = sizeof(USB_BFF_DEVICE_INFO_V1);
+        for (i = 0; i < copied; i++)
+        {
+            UsbBffpToWire(&snaps[i], &outV1->Entries[i]);
+        }
+    }
+    else
+    {
+        RtlZeroMemory(outV2, headerSize);
+        outV2->HeaderSize = (ULONG)headerSize;
+        outV2->Version = USB_BFF_STRUCTURE_VERSION_V2;
+        outV2->TotalCount = total;
+        outV2->ReturnedCount = copied;
+        outV2->InventoryGeneration = generation;
+        outV2->EntrySize = sizeof(USB_BFF_DEVICE_INFO_V2);
+        for (i = 0; i < copied; i++)
+        {
+            UsbBffpToWireV2(&snaps[i], &outV2->Entries[i]);
+        }
     }
 
     if (snaps != NULL)
@@ -264,7 +432,7 @@ UsbBffpEnumDevices(
         ExFreePoolWithTag(snaps, USBBFF_TAG);
     }
 
-    *Information = headerSize + (size_t)copied * sizeof(USB_BFF_DEVICE_INFO_V1);
+    *Information = headerSize + (size_t)copied * entrySize;
 
     // STATUS_BUFFER_OVERFLOW is a warning: the data copied so far still reaches the caller.
     return enumStatus;
@@ -296,6 +464,22 @@ UsbBffEvtControlIoDeviceControl(
 
     case IOCTL_USB_BFF_ENUM_DEVICES:
         status = UsbBffpEnumDevices(Request, &information);
+        break;
+
+    case IOCTL_USB_BFF_GET_CAPABILITIES:
+        status = UsbBffpGetCapabilities(Request, &information);
+        break;
+
+    case IOCTL_USB_BFF_GET_POLICY:
+        status = UsbBffpGetPolicy(Request, &information);
+        break;
+
+    case IOCTL_USB_BFF_SET_POLICY:
+        status = UsbBffpSetPolicy(Request);
+        break;
+
+    case IOCTL_USB_BFF_REMOVE_POLICY:
+        status = UsbBffpRemovePolicy();
         break;
 
     default:

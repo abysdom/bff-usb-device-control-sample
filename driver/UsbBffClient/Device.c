@@ -95,12 +95,9 @@ Routine Description:
     BFF_DEVICE_ADD. Called at PASSIVE_LEVEL after BFF has created the child filter DO and
     attached it to the child PDO, and before the child is committed to BFF's own list.
 
-    Policy for failures: this routine returns a failure status ONLY when the per-child context
-    cannot be allocated, because without it no later callback can work. A failure status makes
-    BFF delete the filter DO and possibly mask the PDO, i.e. the device disappears from PnP.
-    Every identity-acquisition failure is non-fatal and merely reduces IdentityFlags.
-    The fail-open / fail-closed decision for the out-of-memory case belongs to the M2 policy
-    architecture (spec section 15) and should be revisited there.
+    Policy never causes this routine to fail: blocking is done in
+    IRP_MN_QUERY_CAPABILITIES (see Enforcement.c), and the device stays in the
+    inventory. Only a context allocation failure is fatal here.
 
 --*/
 {
@@ -155,6 +152,8 @@ Routine Description:
                     __FUNCTION__, ctx->PhysicalDeviceObject, status));
     }
 
+    UsbBffIdentityCacheLookup(ctx);
+
     //
     // A non-composite device has all the identity it will ever get. A composite device stays in
     // IdentityPending until usbccgp asks for our interface and the start callback delivers the
@@ -165,10 +164,12 @@ Routine Description:
         InterlockedExchange(&ctx->State, UsbBffStateIdentityReady);
     }
 
+    UsbBffInventoryEvaluateContext(ctx, NULL);
     UsbBffInventoryInsert(ctx);
 
-    USBBFF_LOG(("%s: PDO %p VID_%04X&PID_%04X category %d composite %d\n",
+    USBBFF_LOG(("%s: filter DO %p PDO %p VID_%04X&PID_%04X category %d composite %d\n",
                 __FUNCTION__,
+                BffDeviceWdmGetDeviceObject(BffDevice),
                 ctx->PhysicalDeviceObject,
                 ctx->Identity.VID,
                 ctx->Identity.PID,

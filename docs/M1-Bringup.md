@@ -16,7 +16,7 @@
 
 ## 1. 建置
 
-1. 以 git submodule 加入 BFF 到 `external\bff`(或修改 `UsbBffClient.vcxproj` 內的 `BffDir`)。`BffDir` 必須指向含有 `bff.c`、`bff.h`、`private.h` 的資料夾。
+1. 確認 BFF 原始碼位於 `bus-filter-framework\bff`；`UsbBffClient.vcxproj` 直接引用此路徑下的 `bff.c`、`bff.h`、`private.h`。若放在其他位置，請更新專案檔中的相對路徑。
 2. 在 repo 根目錄執行 `nuget restore UsbBffSample.sln`(套件會放在 `packages\`)。
 3. 以 Visual Studio 2022 建置 `Debug|x64`。
 4. 另外編譯主控台:`cl /nologo /W4 /DUNICODE /D_UNICODE app\UsbDeviceControlConsole\main.c`
@@ -84,7 +84,7 @@ UsbDeviceControlConsole.exe -v -w
 
 ## 5.1 驗證 composite 裝置(Path B)
 
-**請在第 5 節通過之後再做,並備妥還原方式**(虛擬機快照)。Path B 對 usbccgp 的行為是未文件化的:callback 一律回傳 `STATUS_SUCCESS` 且不提供 function descriptor。已知回傳 `STATUS_NOT_SUPPORTED` 會讓整個裝置被移除(code 10);回傳 `STATUS_SUCCESS` 則可正常啟動。
+**請在第 5 節通過之後再做,並備妥還原方式**(虛擬機快照)。Path B 對 usbccgp 的行為是未文件化的:M1 階段 callback 一律回傳 `STATUS_SUCCESS` 且不提供 function descriptor;M2 起,若已強制 Block 且 `CompositeBlockAction = FailCallback`,會回傳 `STATUS_NOT_SUPPORTED`(見 `M1-Design.md` §10、`M2-Design.md` §6.3)。已知回傳 `STATUS_NOT_SUPPORTED` 會讓整個裝置被移除(code 10);回傳 `STATUS_SUCCESS` 則可正常啟動。
 
 安全閥(INF 安裝時已建立,預設 1;設為 0 即不提供該介面,usbccgp 行為與沒有本 driver 時相同;修改後需重新載入 driver 或重新開機):
 

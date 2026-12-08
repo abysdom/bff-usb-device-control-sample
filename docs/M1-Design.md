@@ -25,9 +25,9 @@
 | `UsbIdentity.c` | 已完成 | Path A;以 PnP 查詢(QUERY_ID / QUERY_DEVICE_TEXT / QUERY_CAPABILITIES)取得 instance id、serial、container id、location、port |
 | `Inventory.c` | 已完成 | client 自有 child list、snapshot、惰性逾時判斷 |
 | `Device.c` | 已完成 | 上層 filter `WDFDEVICE`、`BFF_DEVICE_ADD` / `BFF_DEVICE_REMOVE` |
-| `Pnp.c` | 已完成 | `START_DEVICE`(記錄啟動時間)、`SURPRISE_REMOVAL`、`QUERY_INTERFACE` 與 `USBC_START_DEVICE_CALLBACK`(Path B,一律回傳 `STATUS_SUCCESS`)、`QUERY_ID`(hub compatible ID 注入) |
+| `Pnp.c` | 已完成 | `START_DEVICE`(記錄啟動時間)、`SURPRISE_REMOVAL`、`QUERY_INTERFACE` 與 `USBC_START_DEVICE_CALLBACK`(Path B;M1 一律回傳 `STATUS_SUCCESS`;M2 起僅在已強制的 Block 且 `FailCallback` 時回傳 `STATUS_NOT_SUPPORTED`,見 `M2-Design.md` §6.3)、`QUERY_ID`(hub compatible ID 注入) |
 | `Driver.c` | 已完成 | `DriverEntry`、BFF 初始化(目前以 `USBBFF_LOG` 代替 WPP) |
-| `Control.c` | 已完成 | 唯讀 `GET_VERSION` / `ENUM_DEVICES`(SDDL 限 SYSTEM 與 Administrators) |
+| `Control.c` | 已完成 | `GET_VERSION` / `ENUM_DEVICES`;M2 起另含 `GET_CAPABILITIES` 與 policy IOCTL(見 `M2-Design.md` §9;SDDL 限 SYSTEM 與 Administrators) |
 | `shared/UsbBffProtocol.h` | 已完成 | user/kernel 共用的 IOCTL 與 V1 結構 |
 | `app/UsbDeviceControlConsole/main.c` | 已完成 | 最小 user-mode 主控台:`-v` 詳細、`-w` 監看變化(需以系統管理員執行) |
 | `install/UsbBffClient.inx` | 已完成 | Extension INF(UTF-16LE with BOM,符合 `.gitattributes`) |
@@ -159,11 +159,11 @@ ServiceBinary = %13%\UsbBffClient.sys
 | `STATUS_NOT_SUPPORTED` | **失敗。** usbccgp 不會沿用預設分組,PnP manager 移除整個 composite 裝置,裝置管理員顯示 code 10。原假設 S2 不成立 |
 | `STATUS_SUCCESS`(不提供 function descriptor) | **composite 裝置可正常啟動** |
 
-因此 callback **一律回傳 `STATUS_SUCCESS`**,包含 descriptor 為 NULL、descriptor 格式異常、inventory 找不到該 PDO 等所有路徑。觀察失敗只記錄,不影響回傳值。
+M1 callback **一律回傳 `STATUS_SUCCESS`**,包含 descriptor 為 NULL、descriptor 格式異常、inventory 找不到該 PDO 等所有路徑。M2 起僅在「已強制的 Block 且 `CompositeBlockAction = FailCallback`」時回傳 `STATUS_NOT_SUPPORTED`(見 `M2-Design.md` §6.3);其他路徑仍回傳 `STATUS_SUCCESS`。觀察失敗只記錄,不影響回傳值。
 
 ### 實作
 
-- `QUERY_INTERFACE` handler 回應 `GUID_USBC_DEVICE_CONFIGURATION_INTERFACE_V1`;介面結構由要求端(usbccgp)配置,driver 只填入欄位,其餘清為零。
+- `QUERY_INTERFACE` handler 回應 `USB_BUS_INTERFACE_USBC_CONFIGURATION_GUID`;介面結構由要求端(usbccgp)配置,driver 只填入欄位,其餘清為零。
 - callback 沒有 context 參數,只收到 `PdoDeviceObject`,以 PDO 在 inventory 中查找(`UsbBffInventoryApplyDescriptorsByPdo`)。
 - callback 輸出 `*FunctionDescriptorBuffer = NULL`、`*FunctionDescriptorBufferLength = 0`。
 - Interface reference 只維護診斷用計數,**不使用 BFF 的 RemoveLock**:若要求端沒有對稱呼叫 Dereference,`IRP_MN_REMOVE_DEVICE` 會永遠等待。Context 的生命週期由 stack 順序保證(上方的 usbccgp 先於本 filter 被移除)。因此 Spec §25 示範矩陣中的 `AcquireRemoveLock` / `ReleaseRemoveLock` 在這裡沒有使用。
@@ -179,7 +179,7 @@ ServiceBinary = %13%\UsbBffClient.sys
 
 ### 對 Spec 的影響
 
-Spec 以此 callback 取得 composite 的 Device Identity,方向可保留,但須補充:(a) callback 必須一律回傳 `STATUS_SUCCESS`,不得以失敗狀態表示「不處理」;(b) 提供空的 function descriptor 屬於未文件化的行為,須列為已知風險並說明驗證結果;(c) 不應宣稱可用 `STATUS_NOT_SUPPORTED` 退回預設行為。
+Spec 以此 callback 取得 composite 的 Device Identity,方向可保留,但須補充:(a) 除 M2 的「已強制 Block + `FailCallback`」情況外,callback 必須回傳 `STATUS_SUCCESS`,不得以失敗狀態表示「不處理」;(b) 提供空的 function descriptor 屬於未文件化的行為,須列為已知風險並說明驗證結果;(c) 不應宣稱可用 `STATUS_NOT_SUPPORTED` 退回預設行為。
 
 ### 備選方案(未實作)
 
@@ -229,3 +229,5 @@ root hub stack (filter loaded by hardware id: USB\ROOT_HUB / ROOT_HUB20 / ROOT_H
 |---|---|---|
 | `EnableCompositeCallback` (DWORD) | 1 | 0 = 不提供 composite 設定介面(關閉 Path B) |
 | `EnableHubIdInjection` (DWORD) | 1 | 0 = 不修改 hub 子裝置的 compatible ID |
+| `EnableEnforcement` (DWORD) | 1 | M2 起使用;0 = 僅記錄,不封鎖或撤銷(見 `M2-Design.md` §11) |
+| `NoPolicyDecision` (DWORD) | 1 | M2 起使用;1 = Allow(fail-open),2 = Audit(見 `M2-Design.md` §11) |
