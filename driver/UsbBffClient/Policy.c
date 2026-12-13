@@ -660,3 +660,69 @@ UsbBffPolicyGetSummaryV3(
     out->Generation = UsbBffPolicy.Generation;
     WdfWaitLockRelease(UsbBffPolicy.Lock);
 }
+
+_Use_decl_annotations_
+VOID
+UsbBffPolicySetLkgPresent(
+    ULONG Present
+    )
+{
+    if (UsbBffPolicy.Lock == NULL)
+    {
+        return;
+    }
+
+    WdfWaitLockAcquire(UsbBffPolicy.Lock, NULL);
+    UsbBffPolicy.LkgPresent = Present != 0 ? 1 : 0;
+    WdfWaitLockRelease(UsbBffPolicy.Lock);
+}
+
+_Use_decl_annotations_
+VOID
+UsbBffPolicySetLkgPersisted(
+    ULONG Persisted
+    )
+{
+    if (UsbBffPolicy.Lock == NULL)
+    {
+        return;
+    }
+
+    WdfWaitLockAcquire(UsbBffPolicy.Lock, NULL);
+    UsbBffPolicy.LkgPersisted = Persisted != 0 ? 1 : 0;
+    WdfWaitLockRelease(UsbBffPolicy.Lock);
+}
+
+_Use_decl_annotations_
+VOID
+UsbBffPolicySetLkgPersistedIfGeneration(
+    ULONG Generation,
+    ULONG Persisted
+    )
+{
+    if (UsbBffPolicy.Lock == NULL)
+    {
+        return;
+    }
+
+    WdfWaitLockAcquire(UsbBffPolicy.Lock, NULL);
+    UsbBffPolicy.LkgPersisted =
+        (UsbBffPolicy.Generation == Generation && Persisted != 0) ? 1 : 0;
+    WdfWaitLockRelease(UsbBffPolicy.Lock);
+}
+
+_Use_decl_annotations_
+VOID
+UsbBffPolicySetLkgStatus(
+    NTSTATUS Status
+    )
+{
+    if (UsbBffPolicy.Lock == NULL)
+    {
+        return;
+    }
+
+    WdfWaitLockAcquire(UsbBffPolicy.Lock, NULL);
+    UsbBffPolicy.LkgLastStatus = Status;
+    WdfWaitLockRelease(UsbBffPolicy.Lock);
+}

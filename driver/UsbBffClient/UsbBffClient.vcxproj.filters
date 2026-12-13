@@ -40,6 +40,9 @@
     <ClCompile Include="Policy.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="PolicyStore.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="Pnp.c">
       <Filter>Source Files</Filter>
     </ClCompile>

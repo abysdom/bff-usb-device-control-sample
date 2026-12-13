@@ -288,7 +288,8 @@ UsbBffpGetCapabilities(
         PUSB_BFF_CAPABILITIES_V3 outV3 = (PUSB_BFF_CAPABILITIES_V3)outV2;
         outV3->EventRingSize = USB_BFF_EVENT_RING_SIZE;
         outV3->EventEntrySize = sizeof(USB_BFF_EVENT_V3);
-        outV3->Features = USB_BFF_FEATURE_EVENTS;
+        outV3->Features = USB_BFF_FEATURE_EVENTS | USB_BFF_FEATURE_LKG;
+        outV3->LkgEnabled = UsbBffEnableLkg ? 1 : 0;
     }
     *Information = outV2->Size;
     return STATUS_SUCCESS;
@@ -385,6 +386,7 @@ UsbBffpSetPolicy(
     {
         UsbBffEventPostPolicy(USB_BFF_EVENT_POLICY_CHANGED, status);
         UsbBffInventoryReevaluateAll();
+        (VOID)UsbBffPolicyStorePersistCurrent();
     }
     else
     {
@@ -394,14 +396,16 @@ UsbBffpSetPolicy(
 }
 
 static NTSTATUS
-UsbBffpRemovePolicy(
-    VOID
-    )
+UsbBffpRemovePolicy(VOID)
 {
-    UsbBffPolicyRemove();
+    NTSTATUS status = UsbBffPolicyStoreDelete();
     UsbBffEventPostPolicy(USB_BFF_EVENT_POLICY_CHANGED, STATUS_SUCCESS);
     UsbBffInventoryReevaluateAll();
-    return STATUS_SUCCESS;
+    if (!NT_SUCCESS(status))
+    {
+        UsbBffEventPostPolicy(USB_BFF_EVENT_POLICY_ERROR, status);
+    }
+    return status;
 }
 
 static NTSTATUS

@@ -535,6 +535,45 @@ UsbBffPolicyGetSummaryV3(
     _Out_ PVOID Summary
     );
 
+VOID
+UsbBffPolicySetLkgPresent(
+    _In_ ULONG Present
+    );
+
+VOID
+UsbBffPolicySetLkgPersisted(
+    _In_ ULONG Persisted
+    );
+
+VOID
+UsbBffPolicySetLkgPersistedIfGeneration(
+    _In_ ULONG Generation,
+    _In_ ULONG Persisted
+    );
+
+VOID
+UsbBffPolicySetLkgStatus(
+    _In_ NTSTATUS Status
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+UsbBffPolicyStoreInitialize(
+    _In_ WDFDRIVER Driver
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+UsbBffPolicyStoreLoad(VOID);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+UsbBffPolicyStorePersistCurrent(VOID);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+UsbBffPolicyStoreDelete(VOID);
+
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 UsbBffEventInitialize(
@@ -588,6 +627,7 @@ UsbBffContextCasEnforcement(
 
 extern BOOLEAN UsbBffEnableEnforcement;
 extern ULONG UsbBffNoPolicyDecision;
+extern BOOLEAN UsbBffEnableLkg;
 
 // ---------------------------------------------------------------------------
 // Enforcement.c

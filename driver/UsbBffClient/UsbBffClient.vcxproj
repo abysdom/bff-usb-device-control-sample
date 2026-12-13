@@ -119,6 +119,7 @@
     <ClCompile Include="Enforcement.c" />
     <ClCompile Include="Inventory.c" />
     <ClCompile Include="Policy.c" />
+    <ClCompile Include="PolicyStore.c" />
     <ClCompile Include="Pnp.c" />
     <ClCompile Include="UsbClassification.c" />
     <ClCompile Include="UsbIdentity.c" />

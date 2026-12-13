@@ -976,7 +976,7 @@ static int RunPolicyCommand(int argc, WCHAR **argv)
 
     if (argc == 3 && _wcsicmp(argv[2], L"show") == 0)
     {
-        USB_BFF_POLICY_SUMMARY_V2 summary;
+        USB_BFF_POLICY_SUMMARY_V3 summary;
         DWORD returned = 0;
 
         device = UsbBffClientDriver(GENERIC_READ);
@@ -986,7 +986,9 @@ static int RunPolicyCommand(int argc, WCHAR **argv)
             return 1;
         }
         ZeroMemory(&summary, sizeof(summary));
-        if (!DeviceIoControl(device, IOCTL_USB_BFF_GET_POLICY, NULL, 0,
+        ULONG request[2] = { sizeof(request), USB_BFF_STRUCTURE_VERSION_V3 };
+
+        if (!DeviceIoControl(device, IOCTL_USB_BFF_GET_POLICY, request, sizeof(request),
                             &summary, sizeof(summary), &returned, NULL))
         {
             error = GetLastError();
@@ -995,25 +997,30 @@ static int RunPolicyCommand(int argc, WCHAR **argv)
             return 1;
         }
         CloseHandle(device);
-        if (returned != sizeof(summary) || summary.Size != sizeof(summary) ||
-            summary.Version != USB_BFF_STRUCTURE_VERSION_V2)
+        if (returned != sizeof(summary) || summary.V2.Size != sizeof(summary) ||
+            summary.V2.Version != USB_BFF_STRUCTURE_VERSION_V3)
         {
             wprintf(L"GET_POLICY returned invalid data.\n");
             return 1;
         }
-        if (!summary.Present)
+        if (!summary.V2.Present)
         {
-            wprintf(L"No policy installed.\n");
+            wprintf(L"No policy installed.  source=none lkgPresent=%lu lkgPersisted=%lu lkgStatus=0x%08lX\n",
+                    summary.LkgPresent, summary.LkgPersisted, (ULONG)summary.LkgLastStatus);
         }
         else
         {
             wprintf(L"Policy version %lu, mode %ls, rules %lu, id=",
-                    summary.PolicyVersion,
-                    summary.Mode == USB_BFF_MODE_ENFORCE ? L"enforce" : L"audit",
-                    summary.RuleCount);
-            PrintGuid(&summary.PolicyId);
+                    summary.V2.PolicyVersion,
+                    summary.V2.Mode == USB_BFF_MODE_ENFORCE ? L"enforce" : L"audit",
+                    summary.V2.RuleCount);
+            PrintGuid(&summary.V2.PolicyId);
             wprintf(L", effective=");
-            PrintTime100ns(summary.EffectiveTime100ns);
+            PrintTime100ns(summary.V2.EffectiveTime100ns);
+            wprintf(L"  source=%ls lkgPresent=%lu lkgPersisted=%lu lkgStatus=0x%08lX\n",
+                    summary.Source == USB_BFF_POLICY_SOURCE_LKG ? L"lkg" :
+                    summary.Source == USB_BFF_POLICY_SOURCE_IOCTL ? L"ioctl" : L"none",
+                    summary.LkgPresent, summary.LkgPersisted, (ULONG)summary.LkgLastStatus);
             wprintf(L"\n");
         }
         return 0;

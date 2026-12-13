@@ -33,6 +33,7 @@ static EVT_WDF_DRIVER_UNLOAD UsbBffEvtDriverUnload;
 BOOLEAN UsbBffEnableCompositeCallback = TRUE;
 BOOLEAN UsbBffEnableHubIdInjection = TRUE;
 BOOLEAN UsbBffEnableEnforcement = TRUE;
+BOOLEAN UsbBffEnableLkg = TRUE;
 ULONG UsbBffNoPolicyDecision = USB_BFF_DECISION_ALLOW;
 
 // Declared before the alloc_text pragma, which requires a prior declaration.
@@ -72,6 +73,7 @@ UsbBffReadSettings(
     DECLARE_CONST_UNICODE_STRING(compositeName, L"EnableCompositeCallback");
     DECLARE_CONST_UNICODE_STRING(injectionName, L"EnableHubIdInjection");
     DECLARE_CONST_UNICODE_STRING(enforcementName, L"EnableEnforcement");
+    DECLARE_CONST_UNICODE_STRING(lkgName, L"EnableLkg");
     DECLARE_CONST_UNICODE_STRING(noPolicyName, L"NoPolicyDecision");
     WDFKEY key;
     ULONG noPolicy = 0;
@@ -79,6 +81,7 @@ UsbBffReadSettings(
     UsbBffEnableCompositeCallback = TRUE;
     UsbBffEnableHubIdInjection = TRUE;
     UsbBffEnableEnforcement = TRUE;
+    UsbBffEnableLkg = TRUE;
     UsbBffNoPolicyDecision = USB_BFF_DECISION_ALLOW;
 
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key)))
@@ -86,6 +89,7 @@ UsbBffReadSettings(
         UsbBffReadFlag(key, &compositeName, &UsbBffEnableCompositeCallback);
         UsbBffReadFlag(key, &injectionName, &UsbBffEnableHubIdInjection);
         UsbBffReadFlag(key, &enforcementName, &UsbBffEnableEnforcement);
+        UsbBffReadFlag(key, &lkgName, &UsbBffEnableLkg);
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &noPolicyName, &noPolicy)) &&
             (noPolicy == USB_BFF_DECISION_ALLOW || noPolicy == USB_BFF_DECISION_AUDIT))
         {
@@ -183,11 +187,24 @@ DriverEntry(
         return status;
     }
 
+    status = UsbBffPolicyStoreInitialize(driver);
+    if (!NT_SUCCESS(status))
+    {
+        USBBFF_LOG(("%s: policy store initialization failed: %x\n", __FUNCTION__, status));
+        return status;
+    }
+
     status = UsbBffEventInitialize(driver);
     if (!NT_SUCCESS(status))
     {
         USBBFF_LOG(("%s: event initialization failed: %x\n", __FUNCTION__, status));
         return status;
+    }
+
+    status = UsbBffPolicyStoreLoad();
+    if (!NT_SUCCESS(status))
+    {
+        USBBFF_LOG(("%s: LKG load failed: %x\n", __FUNCTION__, status));
     }
 
     status = BffInitialize(DriverObject, RegistryPath, &initData, driver);
