@@ -15,6 +15,8 @@ Usage:
     UsbDeviceControlConsole.exe -v         also print policy, interfaces and device identity
     UsbDeviceControlConsole.exe -w         watch: print again whenever something changes
     UsbDeviceControlConsole.exe policy set <file> [force] | clear | show
+    UsbDeviceControlConsole.exe events [-f] [--after N]
+    UsbDeviceControlConsole.exe --direct events [-f] [--after N]
     Options can be combined (-v -w). Must run elevated (the device is limited to SYSTEM and
     Administrators).
 
@@ -123,6 +125,56 @@ static DWORD QueryVersion(HANDLE Device, USB_BFF_VERSION_V1 *Version)
         return ERROR_INVALID_DATA;
     }
 
+    return ERROR_SUCCESS;
+}
+
+static DWORD GetEvents(
+    HANDLE Device,
+    ULONGLONG After,
+    ULONG MaxEvents,
+    BOOL Wait,
+    PUSB_BFF_GET_EVENTS_OUTPUT_V3 *Result)
+{
+    USB_BFF_GET_EVENTS_INPUT_V3 in;
+    DWORD header = (DWORD)FIELD_OFFSET(USB_BFF_GET_EVENTS_OUTPUT_V3, Entries);
+    DWORD bytes = header + MaxEvents * (DWORD)sizeof(USB_BFF_EVENT_V3);
+    DWORD returned = 0;
+    PUSB_BFF_GET_EVENTS_OUTPUT_V3 out;
+
+    *Result = NULL;
+    out = (PUSB_BFF_GET_EVENTS_OUTPUT_V3)calloc(1, bytes);
+    if (out == NULL)
+    {
+        return ERROR_OUTOFMEMORY;
+    }
+
+    ZeroMemory(&in, sizeof(in));
+    in.Size = sizeof(in);
+    in.Version = USB_BFF_STRUCTURE_VERSION_V3;
+    in.Flags = Wait ? USB_BFF_GET_EVENTS_WAIT : 0;
+    in.MaxEvents = MaxEvents;
+    in.AfterSequence = After;
+
+    if (!DeviceIoControl(Device, IOCTL_USB_BFF_GET_EVENTS, &in, sizeof(in),
+                         out, bytes, &returned, NULL))
+    {
+        DWORD error = GetLastError();
+        free(out);
+        return error;
+    }
+
+    if (returned < header ||
+        out->HeaderSize != header ||
+        out->Version != USB_BFF_STRUCTURE_VERSION_V3 ||
+        out->EntrySize != sizeof(USB_BFF_EVENT_V3) ||
+        out->ReturnedCount > MaxEvents ||
+        returned < header + out->ReturnedCount * out->EntrySize)
+    {
+        free(out);
+        return ERROR_INVALID_DATA;
+    }
+
+    *Result = out;
     return ERROR_SUCCESS;
 }
 
@@ -262,6 +314,147 @@ static const WCHAR *ReasonName(ULONG Reason)
     case USB_BFF_REASON_ENFORCEMENT_OFF: return L"EnforcementOff";
     default: return L"Unknown";
     }
+}
+
+static const WCHAR *EventName(ULONG Type)
+{
+    switch (Type)
+    {
+    case USB_BFF_EVENT_DEVICE_ADDED: return L"DeviceAdded";
+    case USB_BFF_EVENT_DEVICE_STARTED: return L"DeviceStarted";
+    case USB_BFF_EVENT_DEVICE_REMOVED: return L"DeviceRemoved";
+    case USB_BFF_EVENT_DEVICE_ALLOWED: return L"DeviceAllowed";
+    case USB_BFF_EVENT_DEVICE_AUDIT: return L"DeviceAudit";
+    case USB_BFF_EVENT_DEVICE_BLOCKED: return L"DeviceBlocked";
+    case USB_BFF_EVENT_POLICY_REVOKED: return L"PolicyRevoked";
+    case USB_BFF_EVENT_POLICY_CHANGED: return L"PolicyChanged";
+    case USB_BFF_EVENT_POLICY_ERROR: return L"PolicyError";
+    default: return L"Unknown";
+    }
+}
+
+static void PrintEvent(const USB_BFF_EVENT_V3 *Event)
+{
+    wprintf(L"seq=%llu time=", Event->Sequence);
+    PrintTime100ns(Event->Time100ns);
+    wprintf(L" type=%ls", EventName(Event->Type));
+    if (Event->Type <= USB_BFF_EVENT_POLICY_REVOKED)
+    {
+        wprintf(L" vid=%04X pid=%04X category=%ls enforcement=%ls decision=%ls restartRequired=%ls",
+                Event->VID, Event->PID, CategoryName(Event->Category),
+                EnforcementName(Event->Enforcement), DecisionName(Event->Decision),
+                Event->RestartRequired ? L"yes" : L"no");
+        if (Event->InstanceId[0] != L'\0')
+        {
+            wprintf(L" instance=%ls", Event->InstanceId);
+        }
+    }
+    if (Event->Type == USB_BFF_EVENT_POLICY_ERROR)
+    {
+        wprintf(L" status=0x%08lX", (ULONG)Event->Status);
+    }
+    wprintf(L"\n");
+}
+
+static int RunEventsCommand(int argc, WCHAR **argv, int start)
+{
+    BOOL follow = FALSE;
+    BOOL hasAfter = FALSE;
+    ULONGLONG after = 0;
+    HANDLE device;
+    DWORD error;
+    int i;
+
+    for (i = start; i < argc; i++)
+    {
+        if (_wcsicmp(argv[i], L"-f") == 0)
+        {
+            follow = TRUE;
+        }
+        else if (_wcsicmp(argv[i], L"--after") == 0 && i + 1 < argc)
+        {
+            WCHAR *end = NULL;
+            errno = 0;
+            if (argv[i + 1][0] == L'-')
+            {
+                wprintf(L"Invalid event sequence: %ls\n", argv[i + 1]);
+                return 2;
+            }
+            after = _wcstoui64(argv[++i], &end, 10);
+            if (errno == ERANGE || end == argv[i] || *end != L'\0')
+            {
+                wprintf(L"Invalid event sequence: %ls\n", argv[i]);
+                return 2;
+            }
+            hasAfter = TRUE;
+        }
+        else
+        {
+            wprintf(L"Usage: UsbDeviceControlConsole events [-f] [--after N]\n");
+            return 2;
+        }
+    }
+
+    device = UsbBffClientDriver(GENERIC_READ);
+    if (device == INVALID_HANDLE_VALUE)
+    {
+        wprintf(L"Cannot open %ls (error %lu).\n", USB_BFF_USER_PATH, GetLastError());
+        return 1;
+    }
+
+    {
+        PUSB_BFF_GET_EVENTS_OUTPUT_V3 probe = NULL;
+        error = GetEvents(device, 0, 0, FALSE, &probe);
+        if (error != ERROR_SUCCESS)
+        {
+            wprintf(L"GET_EVENTS probe failed (error %lu).\n", error);
+            CloseHandle(device);
+            return 1;
+        }
+        if (!hasAfter)
+        {
+            after = follow ?
+                (probe->NextSequence == 0 ? 0 : probe->NextSequence - 1) :
+                (probe->NextSequence > USB_BFF_MAX_EVENTS_PER_CALL ?
+                    probe->NextSequence - USB_BFF_MAX_EVENTS_PER_CALL - 1 : 0);
+        }
+        free(probe);
+    }
+
+    for (;;)
+    {
+        PUSB_BFF_GET_EVENTS_OUTPUT_V3 out = NULL;
+        ULONG iEvent;
+        error = GetEvents(device, after, USB_BFF_MAX_EVENTS_PER_CALL, follow, &out);
+        if (error != ERROR_SUCCESS)
+        {
+            wprintf(L"GET_EVENTS failed (error %lu).\n", error);
+            CloseHandle(device);
+            return 1;
+        }
+
+        if (out->LostCount != 0)
+        {
+            wprintf(L"Warning: %llu event(s) were lost; re-enumerate devices for current state.\n",
+                    out->LostCount);
+        }
+        for (iEvent = 0; iEvent < out->ReturnedCount; iEvent++)
+        {
+            PrintEvent(&out->Entries[iEvent]);
+            after = out->Entries[iEvent].Sequence;
+        }
+
+        if (out->ReturnedCount == 0 ||
+            (!follow && out->ReturnedCount < USB_BFF_MAX_EVENTS_PER_CALL))
+        {
+            free(out);
+            break;
+        }
+        free(out);
+    }
+
+    CloseHandle(device);
+    return 0;
 }
 
 static const USB_BFF_DEVICE_INFO_V1 *DeviceV1(const USB_BFF_DEVICE_INFO_V2 *Device)
@@ -839,7 +1032,9 @@ static void Usage(void)
     wprintf(L"Usage: UsbDeviceControlConsole [-v] [-w]\n"
             L"  -v  verbose (policy, interfaces, instance id, container id)\n"
             L"  -w  watch for changes (Ctrl+C to stop)\n"
-            L"  policy set <file> [force] | clear | show\n");
+            L"  policy set <file> [force] | clear | show\n"
+            L"  events [-f] [--after N]\n"
+            L"  --direct events [-f] [--after N]\n");
 }
 
 int wmain(int argc, wchar_t **argv)
@@ -853,6 +1048,15 @@ int wmain(int argc, wchar_t **argv)
     BOOL first = TRUE;
     int i;
 
+    if (argc > 1 && _wcsicmp(argv[1], L"events") == 0)
+    {
+        return RunEventsCommand(argc, argv, 2);
+    }
+    if (argc > 2 && _wcsicmp(argv[1], L"--direct") == 0 &&
+        _wcsicmp(argv[2], L"events") == 0)
+    {
+        return RunEventsCommand(argc, argv, 3);
+    }
     if (argc > 1 && _wcsicmp(argv[1], L"policy") == 0)
     {
         return RunPolicyCommand(argc, argv);

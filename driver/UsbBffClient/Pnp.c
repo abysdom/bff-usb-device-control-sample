@@ -171,7 +171,11 @@ UsbBffPnpSurpriseRemoval(
              InterlockedCompareExchange(&ctx->Enforcement, 0, 0) ==
                  UsbBffEnforcementCyclePending))
         {
-            InterlockedExchange(&ctx->Enforcement, UsbBffEnforcementRevoked);
+            UsbBffContextSetEnforcement(ctx, UsbBffEnforcementRevoked);
+        }
+        if (InterlockedCompareExchange(&ctx->RemovedEventSent, 1, 0) == 0)
+        {
+            UsbBffEventPostDevice(USB_BFF_EVENT_DEVICE_REMOVED, ctx);
         }
     }
 

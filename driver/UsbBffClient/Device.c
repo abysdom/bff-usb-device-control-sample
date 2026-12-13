@@ -18,6 +18,7 @@ Environment:
 --*/
 
 #include "UsbBffClient.h"
+#include "..\..\shared\UsbBffProtocol.h"
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, UsbBffCreateDevice)
@@ -166,6 +167,8 @@ Routine Description:
 
     UsbBffInventoryEvaluateContext(ctx, NULL);
     UsbBffInventoryInsert(ctx);
+    UsbBffEventPostDevice(USB_BFF_EVENT_DEVICE_ADDED, ctx);
+    UsbBffContextNoteDecision(ctx);
 
     USBBFF_LOG(("%s: filter DO %p PDO %p VID_%04X&PID_%04X category %d composite %d\n",
                 __FUNCTION__,
@@ -214,6 +217,10 @@ Routine Description:
     }
 
     InterlockedExchange(&ctx->State, UsbBffStateRemoved);
+    if (InterlockedCompareExchange(&ctx->RemovedEventSent, 1, 0) == 0)
+    {
+        UsbBffEventPostDevice(USB_BFF_EVENT_DEVICE_REMOVED, ctx);
+    }
     UsbBffInventoryRemove(ctx);
 
     USBBFF_LOG(("%s: PDO %p removed\n", __FUNCTION__, ctx->PhysicalDeviceObject));

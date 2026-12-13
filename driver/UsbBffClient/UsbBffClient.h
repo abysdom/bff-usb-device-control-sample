@@ -209,6 +209,8 @@ typedef struct _USBBFF_DEVICE_CONTEXT
     volatile LONG               Enforcement;         // USBBFF_ENFORCEMENT
     volatile LONG               PolicyEnforced;
     volatile LONG               RestartRequired;
+    volatile LONG               LastEventKey;
+    volatile LONG               RemovedEventSent;
     ULONG                       Reason;
     ULONG                       ReasonCode;
     GUID                        PolicyId;
@@ -493,6 +495,29 @@ UsbBffPolicySet(
     );
 
 _IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+UsbBffPolicyValidate(
+    _In_reads_bytes_(InputLength) const VOID *Input,
+    _In_ ULONG InputLength
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+UsbBffPolicySetEx(
+    _In_reads_bytes_(InputLength) const VOID *Input,
+    _In_ ULONG InputLength,
+    _In_ ULONG Source
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+UsbBffPolicyCopyCurrent(
+    _Outptr_result_maybenull_ PVOID *Copy,
+    _Out_ PULONG Length,
+    _Out_ PULONG Generation
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
 VOID
 UsbBffPolicyRemove(
     VOID
@@ -502,6 +527,63 @@ _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 UsbBffPolicyGetSummary(
     _Out_ PVOID Summary
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+UsbBffPolicyGetSummaryV3(
+    _Out_ PVOID Summary
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+UsbBffEventInitialize(
+    _In_ WDFDRIVER Driver
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+UsbBffEventSetWaitQueue(
+    _In_ WDFQUEUE WaitQueue
+    );
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID
+UsbBffEventPostDevice(
+    _In_ ULONG Type,
+    _In_ const USBBFF_DEVICE_CONTEXT *Ctx
+    );
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID
+UsbBffEventPostPolicy(
+    _In_ ULONG Type,
+    _In_ NTSTATUS Status
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+UsbBffEventGet(
+    _In_ WDFREQUEST Request,
+    _Out_ PULONG_PTR Information
+    );
+
+VOID
+UsbBffContextNoteDecision(
+    _Inout_ PUSBBFF_DEVICE_CONTEXT Ctx
+    );
+
+LONG
+UsbBffContextSetEnforcement(
+    _Inout_ PUSBBFF_DEVICE_CONTEXT Ctx,
+    _In_ LONG New
+    );
+
+LONG
+UsbBffContextCasEnforcement(
+    _Inout_ PUSBBFF_DEVICE_CONTEXT Ctx,
+    _In_ LONG New,
+    _In_ LONG Expected
     );
 
 extern BOOLEAN UsbBffEnableEnforcement;

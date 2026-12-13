@@ -28,6 +28,9 @@
     <ClCompile Include="Driver.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="Event.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="Enforcement.c">
       <Filter>Source Files</Filter>
     </ClCompile>

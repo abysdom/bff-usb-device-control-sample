@@ -25,7 +25,7 @@ Compatibility rules (spec section 21):
 
 #pragma once
 
-#define USB_BFF_PROTOCOL_VERSION        2
+#define USB_BFF_PROTOCOL_VERSION        3
 
 // Win32 path used with CreateFile().
 #define USB_BFF_USER_PATH               L"\\\\.\\UsbBffClient"
@@ -52,7 +52,7 @@ Compatibility rules (spec section 21):
 #define IOCTL_USB_BFF_ENUM_DEVICES \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS)
 
-// 0x803 remains reserved for GET_DEVICE_INFO; 0x806 remains reserved for GET_EVENTS.
+// 0x803 remains reserved for GET_DEVICE_INFO
 #define IOCTL_USB_BFF_GET_POLICY \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x807, METHOD_BUFFERED, FILE_READ_ACCESS)
 
@@ -62,9 +62,31 @@ Compatibility rules (spec section 21):
 #define IOCTL_USB_BFF_REMOVE_POLICY \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x805, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
+#define IOCTL_USB_BFF_GET_EVENTS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x806, METHOD_BUFFERED, FILE_READ_ACCESS)
+
 // Structure versions for the append-only inventory protocol.
 #define USB_BFF_STRUCTURE_VERSION_V1    1
 #define USB_BFF_STRUCTURE_VERSION_V2    2
+#define USB_BFF_STRUCTURE_VERSION_V3    3
+
+#define USB_BFF_EVENT_RING_SIZE         256
+#define USB_BFF_MAX_EVENTS_PER_CALL     64
+#define USB_BFF_GET_EVENTS_WAIT         0x00000001
+
+#define USB_BFF_EVENT_DEVICE_ADDED       1
+#define USB_BFF_EVENT_DEVICE_STARTED     2
+#define USB_BFF_EVENT_DEVICE_REMOVED     3
+#define USB_BFF_EVENT_DEVICE_ALLOWED     4
+#define USB_BFF_EVENT_DEVICE_AUDIT       5
+#define USB_BFF_EVENT_DEVICE_BLOCKED     6
+#define USB_BFF_EVENT_POLICY_REVOKED     7
+#define USB_BFF_EVENT_POLICY_CHANGED     8
+#define USB_BFF_EVENT_POLICY_ERROR      9
+
+#define USB_BFF_POLICY_SOURCE_NONE       0
+#define USB_BFF_POLICY_SOURCE_IOCTL      1
+#define USB_BFF_POLICY_SOURCE_LKG        2
 
 // Policy decision, mode and rule matching values.
 #define USB_BFF_DECISION_ALLOW           1
@@ -281,6 +303,18 @@ typedef struct _USB_BFF_CAPABILITIES_V2
     ULONG EnableEnforcement;
 } USB_BFF_CAPABILITIES_V2, *PUSB_BFF_CAPABILITIES_V2;
 
+typedef struct _USB_BFF_CAPABILITIES_V3
+{
+    USB_BFF_CAPABILITIES_V2 V2;
+    ULONG EventRingSize;
+    ULONG EventEntrySize;
+    ULONG Features;
+    ULONG LkgEnabled;
+} USB_BFF_CAPABILITIES_V3, *PUSB_BFF_CAPABILITIES_V3;
+
+#define USB_BFF_FEATURE_EVENTS            0x00000001
+#define USB_BFF_FEATURE_LKG               0x00000002
+
 typedef struct _USB_BFF_POLICY_RULE_V2
 {
     ULONG Size;
@@ -328,6 +362,67 @@ typedef struct _USB_BFF_POLICY_SUMMARY_V2
     ULONGLONG EffectiveTime100ns;   // system time (FILETIME epoch) when the policy took effect
 } USB_BFF_POLICY_SUMMARY_V2, *PUSB_BFF_POLICY_SUMMARY_V2;
 
+typedef struct _USB_BFF_POLICY_SUMMARY_V3
+{
+    USB_BFF_POLICY_SUMMARY_V2 V2;
+    ULONG Source;
+    ULONG LkgPresent;
+    ULONG LkgPersisted;
+    LONG LkgLastStatus;
+    ULONG Generation;
+} USB_BFF_POLICY_SUMMARY_V3, *PUSB_BFF_POLICY_SUMMARY_V3;
+
+typedef struct _USB_BFF_EVENT_V3
+{
+    ULONG Size;
+    ULONG Type;
+    ULONGLONG Sequence;
+    ULONGLONG Time100ns;
+    LONG Status;
+    ULONG Decision;
+    ULONG Enforcement;
+    ULONG Reason;
+    ULONG ReasonCode;
+    ULONG RestartRequired;
+    GUID PolicyId;
+    ULONG PolicyVersion;
+    ULONG RuleIndex;
+    USHORT VID;
+    USHORT PID;
+    USHORT BcdDevice;
+    USHORT Reserved0;
+    ULONG NodeKind;
+    ULONG Category;
+    ULONG IsComposite;
+    ULONG InterfaceCategoryMask;
+    ULONG HasSerial;
+    ULONG PortNumber;
+    GUID ContainerId;
+    WCHAR InstanceId[USB_BFF_MAX_STRING];
+} USB_BFF_EVENT_V3, *PUSB_BFF_EVENT_V3;
+
+typedef struct _USB_BFF_GET_EVENTS_INPUT_V3
+{
+    ULONG Size;
+    ULONG Version;
+    ULONG Flags;
+    ULONG MaxEvents;
+    ULONGLONG AfterSequence;
+} USB_BFF_GET_EVENTS_INPUT_V3, *PUSB_BFF_GET_EVENTS_INPUT_V3;
+
+typedef struct _USB_BFF_GET_EVENTS_OUTPUT_V3
+{
+    ULONG HeaderSize;
+    ULONG Version;
+    ULONG EntrySize;
+    ULONG ReturnedCount;
+    GUID LoadId;
+    ULONGLONG FirstSequence;
+    ULONGLONG NextSequence;
+    ULONGLONG LostCount;
+    USB_BFF_EVENT_V3 Entries[1];
+} USB_BFF_GET_EVENTS_OUTPUT_V3, *PUSB_BFF_GET_EVENTS_OUTPUT_V3;
+
 #pragma pack(pop)
 
 // Layout sanity: all members are 4-byte aligned multiples, identical on x86 and x64.
@@ -337,3 +432,4 @@ C_ASSERT((sizeof(USB_BFF_ENUM_DEVICES_OUTPUT_V1) % 4) == 0);
 C_ASSERT((sizeof(USB_BFF_DEVICE_INFO_V2) % 4) == 0);
 C_ASSERT((sizeof(USB_BFF_POLICY_RULE_V2) % 4) == 0);
 C_ASSERT((sizeof(USB_BFF_POLICY_SUMMARY_V2) % 4) == 0);
+C_ASSERT((sizeof(USB_BFF_EVENT_V3) % 4) == 0);

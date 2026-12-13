@@ -183,6 +183,13 @@ DriverEntry(
         return status;
     }
 
+    status = UsbBffEventInitialize(driver);
+    if (!NT_SUCCESS(status))
+    {
+        USBBFF_LOG(("%s: event initialization failed: %x\n", __FUNCTION__, status));
+        return status;
+    }
+
     status = BffInitialize(DriverObject, RegistryPath, &initData, driver);
     if (!NT_SUCCESS(status))
     {

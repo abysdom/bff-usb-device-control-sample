@@ -15,6 +15,12 @@ Abstract:
         and IOCTL dispatch), so a wait lock is sufficient.
       - BFF calls BFF_DEVICE_REMOVE while holding its own parent lock. The order is therefore
         always BFF parent lock -> inventory lock.
+      - Full lock order: BFF parent lock -> inventory lock -> policy lock -> event lock.
+        The event lock (a spin lock in Event.c) is a leaf lock, so events may be posted
+        while the inventory lock is held and from DISPATCH_LEVEL completion routines.
+      - Event posting reads the Identity and Connection strings without the inventory lock.
+        They must not change after UsbBffInventoryInsert(); only numeric fields and the
+        classification are updated later (see UsbBffpApplyDescriptorsLocked).
 
     Lifetime:
       - A context is removed from the list in BFF_DEVICE_REMOVE, which BFF invokes before it
@@ -320,6 +326,8 @@ UsbBffInventoryMarkStarted(
     PUSBBFF_DEVICE_CONTEXT Ctx
     )
 {
+    BOOLEAN started = FALSE;
+
     PAGED_CODE();
 
     // StartTime100ns is a 64-bit value that the snapshot reader also uses, so both sides go
@@ -333,9 +341,14 @@ UsbBffInventoryMarkStarted(
 
         UsbBffInventory.Generation++;
         Ctx->Generation = UsbBffInventory.Generation;
+        started = TRUE;
     }
 
     WdfWaitLockRelease(UsbBffInventory.Lock);
+    if (started)
+    {
+        UsbBffEventPostDevice(USB_BFF_EVENT_DEVICE_STARTED, Ctx);
+    }
 }
 
 // Fills one snapshot entry. The caller holds the inventory lock.
@@ -440,6 +453,7 @@ UsbBffInventoryEvaluateContext(
         }
         else if (oldEnforcement == UsbBffEnforcementNotEvaluated)
         {
+            // Keep this direct: DeviceAdd must publish Added before its first NoteDecision event.
             InterlockedExchange(&Ctx->Enforcement, UsbBffEnforcementNotEnforced);
         }
     }
@@ -499,7 +513,7 @@ UsbBffInventoryEvaluateByPdo(
         }
         else if (result.Enforced)
         {
-            InterlockedExchange(&ctx->Enforcement, UsbBffEnforcementRevokeRequested);
+            UsbBffContextSetEnforcement(ctx, UsbBffEnforcementRevokeRequested);
         }
         else
         {
@@ -521,6 +535,7 @@ UsbBffInventoryEvaluateByPdo(
         blocked = (result.Decision == UsbBffDecisionBlock && result.Enforced);
         UsbBffInventory.Generation++;
         ctx->Generation = UsbBffInventory.Generation;
+        UsbBffContextNoteDecision(ctx);
         break;
     }
 
@@ -602,6 +617,7 @@ UsbBffInventoryReevaluateAll(
         }
         UsbBffInventory.Generation++;
         ctx->Generation = UsbBffInventory.Generation;
+        UsbBffContextNoteDecision(ctx);
     }
     WdfWaitLockRelease(UsbBffInventory.Lock);
 
@@ -677,7 +693,7 @@ UsbBffInventoryCollectCycleTargets(
         if (revokeMode != USB_BFF_REVOKE_CYCLE_PORT)
         {
             ObReferenceObject(ctx->PhysicalDeviceObject);
-            InterlockedExchange(&ctx->Enforcement, UsbBffEnforcementRevokeRequested);
+            UsbBffContextSetEnforcement(ctx, UsbBffEnforcementRevokeRequested);
             targets[count].BffDevice = NULL;
             targets[count].Irp = NULL;
             targets[count].Pdo = ctx->PhysicalDeviceObject;
@@ -689,7 +705,7 @@ UsbBffInventoryCollectCycleTargets(
         target = BffDeviceWdmGetAttachedDevice(ctx->BffDevice);
         if (target == NULL)
         {
-            InterlockedExchange(&ctx->Enforcement, UsbBffEnforcementCycleFailed);
+            UsbBffContextSetEnforcement(ctx, UsbBffEnforcementCycleFailed);
             USBBFF_LOG(("%s: no attached target for PDO %p\n",
                         __FUNCTION__, ctx->PhysicalDeviceObject));
             continue;
@@ -698,7 +714,7 @@ UsbBffInventoryCollectCycleTargets(
         irp = IoAllocateIrp(target->StackSize, FALSE);
         if (irp == NULL)
         {
-            InterlockedExchange(&ctx->Enforcement, UsbBffEnforcementCycleFailed);
+            UsbBffContextSetEnforcement(ctx, UsbBffEnforcementCycleFailed);
             USBBFF_LOG(("%s: IoAllocateIrp failed for PDO %p\n",
                         __FUNCTION__, ctx->PhysicalDeviceObject));
             continue;
@@ -708,13 +724,13 @@ UsbBffInventoryCollectCycleTargets(
         if (!NT_SUCCESS(status))
         {
             IoFreeIrp(irp);
-            InterlockedExchange(&ctx->Enforcement, UsbBffEnforcementCycleFailed);
+            UsbBffContextSetEnforcement(ctx, UsbBffEnforcementCycleFailed);
             USBBFF_LOG(("%s: remove lock acquisition failed for PDO %p: %x\n",
                         __FUNCTION__, ctx->PhysicalDeviceObject, status));
             continue;
         }
 
-        InterlockedExchange(&ctx->Enforcement, UsbBffEnforcementCyclePending);
+        UsbBffContextSetEnforcement(ctx, UsbBffEnforcementCyclePending);
         targets[count].BffDevice = ctx->BffDevice;
         targets[count].Irp = irp;
         targets[count].Pdo = NULL;

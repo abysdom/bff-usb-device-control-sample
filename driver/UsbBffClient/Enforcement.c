@@ -75,15 +75,16 @@ UsbBffPnpQueryCapabilities(
             // A running device is revoked by the revoke path; do not hide that state.
             if (ctx->State != UsbBffStateStarted)
             {
-                InterlockedExchange(&ctx->Enforcement, UsbBffEnforcementHwDisabled);
+                UsbBffContextSetEnforcement(ctx, UsbBffEnforcementHwDisabled);
             }
         }
         else
         {
-            InterlockedExchange(&ctx->Enforcement, UsbBffEnforcementNotEnforced);
+            UsbBffContextSetEnforcement(ctx, UsbBffEnforcementNotEnforced);
             // The stack is being built again without the flags, so nothing is left to restart.
         }
         InterlockedExchange(&ctx->RestartRequired, FALSE);
+        UsbBffContextNoteDecision(ctx);
     }
 
     status = Irp->IoStatus.Status;
@@ -180,9 +181,9 @@ UsbBffPnpQueryRemoveDevice(
     // query is the last observable step before the Disable/Failed stack is torn down.
     if (NT_SUCCESS(status) && ctx != NULL && UsbBffpIsEnforcedBlock(ctx))
     {
-        (VOID)InterlockedCompareExchange(&ctx->Enforcement,
-                                         UsbBffEnforcementRevoked,
-                                         UsbBffEnforcementRevokeRequested);
+        (VOID)UsbBffContextCasEnforcement(ctx,
+                                          UsbBffEnforcementRevoked,
+                                          UsbBffEnforcementRevokeRequested);
     }
 
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -212,9 +213,9 @@ UsbBffPnpCancelRemoveDevice(
         ctx->State != UsbBffStateRemoved &&
         UsbBffpIsEnforcedBlock(ctx))
     {
-        (VOID)InterlockedCompareExchange(&ctx->Enforcement,
-                                         UsbBffEnforcementRevokeRequested,
-                                         UsbBffEnforcementRevoked);
+        (VOID)UsbBffContextCasEnforcement(ctx,
+                                          UsbBffEnforcementRevokeRequested,
+                                          UsbBffEnforcementRevoked);
     }
 
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -238,9 +239,9 @@ UsbBffpCyclePortCompletion(
     {
         // Only a request that is still pending may be reported as failed. Never overwrite
         // Revoked, which SURPRISE_REMOVAL sets once the hub has re-enumerated the device.
-        (VOID)InterlockedCompareExchange(&ctx->Enforcement,
-                                         UsbBffEnforcementCycleFailed,
-                                         UsbBffEnforcementCyclePending);
+        (VOID)UsbBffContextCasEnforcement(ctx,
+                                          UsbBffEnforcementCycleFailed,
+                                          UsbBffEnforcementCyclePending);
         USBBFF_LOG(("%s: cycle-port IOCTL failed for PDO %p: %x\n",
                     __FUNCTION__, ctx->PhysicalDeviceObject, Irp->IoStatus.Status));
     }
@@ -280,7 +281,7 @@ UsbBffEnforcementSendCycleTargets(
                 PUSBBFF_DEVICE_CONTEXT ctx = UsbBffGetDeviceContext(Targets[i].BffDevice);
                 if (ctx != NULL)
                 {
-                    InterlockedExchange(&ctx->Enforcement, UsbBffEnforcementCycleFailed);
+                    UsbBffContextSetEnforcement(ctx, UsbBffEnforcementCycleFailed);
                     USBBFF_LOG(("%s: attached target disappeared for BFF device %p\n",
                                 __FUNCTION__, Targets[i].BffDevice));
                 }

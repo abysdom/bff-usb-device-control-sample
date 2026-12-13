@@ -115,6 +115,7 @@
     <ClCompile Include="Control.c" />
     <ClCompile Include="Device.c" />
     <ClCompile Include="Driver.c" />
+    <ClCompile Include="Event.c" />
     <ClCompile Include="Enforcement.c" />
     <ClCompile Include="Inventory.c" />
     <ClCompile Include="Policy.c" />

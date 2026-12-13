@@ -8,6 +8,10 @@ Abstract:
 
     Stores, validates, atomically replaces, and evaluates the active USB device policy.
 
+    Validation (UsbBffPolicyValidate) is separate from installation (UsbBffPolicySetEx) so that
+    a policy loaded from the last-known-good store goes through exactly the same checks as one
+    received through IOCTL_USB_BFF_SET_POLICY.
+
 --*/
 
 #include "UsbBffClient.h"
@@ -20,6 +24,10 @@ typedef struct _USBBFF_POLICY_STORE
     PUSB_BFF_POLICY_HEADER_V2 Current;
     ULONG CurrentSize;
     ULONG Generation;
+    ULONG Source;               // USB_BFF_POLICY_SOURCE_*
+    ULONG LkgPresent;           // reported through GET_POLICY V3; maintained by the LKG store
+    ULONG LkgPersisted;         // the installed policy is also in the LKG store
+    NTSTATUS LkgLastStatus;     // status of the last LKG load or persist attempt
 } USBBFF_POLICY_STORE;
 
 static USBBFF_POLICY_STORE UsbBffPolicy;
@@ -183,6 +191,10 @@ UsbBffPolicyInitialize(
     UsbBffPolicy.Current = NULL;
     UsbBffPolicy.CurrentSize = 0;
     UsbBffPolicy.Generation = 0;
+    UsbBffPolicy.Source = USB_BFF_POLICY_SOURCE_NONE;
+    UsbBffPolicy.LkgPresent = 0;
+    UsbBffPolicy.LkgPersisted = 0;
+    UsbBffPolicy.LkgLastStatus = STATUS_SUCCESS;
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = Driver;
@@ -311,14 +323,19 @@ UsbBffPolicyEvaluate(
 
 _Use_decl_annotations_
 NTSTATUS
-UsbBffPolicySet(
+UsbBffPolicyValidate(
     const VOID *Input,
     ULONG InputLength
     )
+/*++
+
+Routine Description:
+
+    Pure validation of a policy blob. No allocation and no lock.
+
+--*/
 {
     const USB_BFF_POLICY_HEADER_V2 *source = (const USB_BFF_POLICY_HEADER_V2 *)Input;
-    PUSB_BFF_POLICY_HEADER_V2 copy;
-    PUSB_BFF_POLICY_HEADER_V2 old;
     SIZE_T rulesBytes;
     SIZE_T expectedSize;
     ULONG i;
@@ -406,6 +423,42 @@ UsbBffPolicySet(
         }
     }
 
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS
+UsbBffPolicySetEx(
+    const VOID *Input,
+    ULONG InputLength,
+    ULONG Source
+    )
+/*++
+
+Routine Description:
+
+    Validates the blob, copies it and swaps it in atomically. On failure the installed policy is
+    unchanged. Source (USB_BFF_POLICY_SOURCE_IOCTL or _LKG) is recorded for GET_POLICY.
+
+--*/
+{
+    PUSB_BFF_POLICY_HEADER_V2 copy;
+    PUSB_BFF_POLICY_HEADER_V2 old;
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    if (Source != USB_BFF_POLICY_SOURCE_IOCTL && Source != USB_BFF_POLICY_SOURCE_LKG)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    status = UsbBffPolicyValidate(Input, InputLength);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+
     copy = (PUSB_BFF_POLICY_HEADER_V2)UsbBffAllocPagedZero(InputLength);
     if (copy == NULL)
     {
@@ -436,9 +489,88 @@ UsbBffPolicySet(
     UsbBffPolicy.Current = copy;
     UsbBffPolicy.CurrentSize = InputLength;
     UsbBffPolicy.Generation++;
+    UsbBffPolicy.Source = Source;
+    // A policy loaded from the LKG store is already persisted; a new one is not yet.
+    UsbBffPolicy.LkgPersisted = (Source == USB_BFF_POLICY_SOURCE_LKG) ? 1 : 0;
     WdfWaitLockRelease(UsbBffPolicy.Lock);
     UsbBffpFreePolicy(old);
     return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS
+UsbBffPolicySet(
+    const VOID *Input,
+    ULONG InputLength
+    )
+{
+    return UsbBffPolicySetEx(Input, InputLength, USB_BFF_POLICY_SOURCE_IOCTL);
+}
+
+_Use_decl_annotations_
+NTSTATUS
+UsbBffPolicyCopyCurrent(
+    PVOID *Copy,
+    PULONG Length,
+    PULONG Generation
+    )
+/*++
+
+Routine Description:
+
+    Returns a pool copy of the installed policy (free with ExFreePoolWithTag and USBBFF_TAG), or
+    *Copy == NULL when none is installed. *Generation is the generation that the copy belongs to.
+    The allocation is made outside the policy lock, so the copy is retried if the policy changed
+    in between.
+
+--*/
+{
+    ULONG attempt;
+
+    PAGED_CODE();
+
+    *Copy = NULL;
+    *Length = 0;
+    *Generation = 0;
+
+    for (attempt = 0; attempt < 3; attempt++)
+    {
+        ULONG size;
+        ULONG generation;
+        PVOID buffer;
+
+        WdfWaitLockAcquire(UsbBffPolicy.Lock, NULL);
+        size = UsbBffPolicy.CurrentSize;
+        generation = UsbBffPolicy.Generation;
+        if (UsbBffPolicy.Current == NULL)
+        {
+            WdfWaitLockRelease(UsbBffPolicy.Lock);
+            *Generation = generation;
+            return STATUS_SUCCESS;
+        }
+        WdfWaitLockRelease(UsbBffPolicy.Lock);
+
+        buffer = UsbBffAllocPagedZero(size);
+        if (buffer == NULL)
+        {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        WdfWaitLockAcquire(UsbBffPolicy.Lock, NULL);
+        if (UsbBffPolicy.Generation == generation && UsbBffPolicy.Current != NULL)
+        {
+            RtlCopyMemory(buffer, UsbBffPolicy.Current, size);
+            WdfWaitLockRelease(UsbBffPolicy.Lock);
+            *Copy = buffer;
+            *Length = size;
+            *Generation = generation;
+            return STATUS_SUCCESS;
+        }
+        WdfWaitLockRelease(UsbBffPolicy.Lock);
+        UsbBffpFreePolicy(buffer);
+    }
+
+    return STATUS_RETRY;
 }
 
 _Use_decl_annotations_
@@ -462,6 +594,8 @@ UsbBffPolicyRemove(
     UsbBffPolicy.Current = NULL;
     UsbBffPolicy.CurrentSize = 0;
     UsbBffPolicy.Generation++;
+    UsbBffPolicy.Source = USB_BFF_POLICY_SOURCE_NONE;
+    UsbBffPolicy.LkgPersisted = 0;
     WdfWaitLockRelease(UsbBffPolicy.Lock);
     UsbBffpFreePolicy(old);
 }
@@ -491,5 +625,38 @@ UsbBffPolicyGetSummary(
         out->RuleCount = policy->RuleCount;
         out->EffectiveTime100ns = policy->EffectiveTime100ns;
     }
+    WdfWaitLockRelease(UsbBffPolicy.Lock);
+}
+
+_Use_decl_annotations_
+VOID
+UsbBffPolicyGetSummaryV3(
+    PVOID Summary
+    )
+{
+    PUSB_BFF_POLICY_SUMMARY_V3 out = (PUSB_BFF_POLICY_SUMMARY_V3)Summary;
+    const USB_BFF_POLICY_HEADER_V2 *policy;
+
+    PAGED_CODE();
+    RtlZeroMemory(out, sizeof(*out));
+    out->V2.Size = sizeof(*out);
+    out->V2.Version = USB_BFF_STRUCTURE_VERSION_V3;
+
+    WdfWaitLockAcquire(UsbBffPolicy.Lock, NULL);
+    policy = UsbBffPolicy.Current;
+    if (policy != NULL)
+    {
+        out->V2.Present = 1;
+        out->V2.PolicyId = policy->PolicyId;
+        out->V2.PolicyVersion = policy->PolicyVersion;
+        out->V2.Mode = policy->Mode;
+        out->V2.RuleCount = policy->RuleCount;
+        out->V2.EffectiveTime100ns = policy->EffectiveTime100ns;
+    }
+    out->Source = UsbBffPolicy.Source;
+    out->LkgPresent = UsbBffPolicy.LkgPresent;
+    out->LkgPersisted = UsbBffPolicy.LkgPersisted;
+    out->LkgLastStatus = UsbBffPolicy.LkgLastStatus;
+    out->Generation = UsbBffPolicy.Generation;
     WdfWaitLockRelease(UsbBffPolicy.Lock);
 }
