@@ -26,6 +26,11 @@ Environment:
     Kernel mode. The device and its queue run at PASSIVE_LEVEL because the inventory uses a
     wait lock.
 
+Life cycle:
+
+    The control device is created when the first hub filter device is added and destroyed when
+    the last one is removed. The driver can be unloaded only when no hub filter devices exist.
+
 Known risk (BFF coupling):
 
     BffInitialize replaces every entry of the driver object's MajorFunction table with
@@ -93,10 +98,18 @@ C_ASSERT((sizeof(USB_BFF_EVENT_V3) % 4) == 0);
 C_ASSERT(USB_BFF_EVENT_DEVICE_ADDED == 1);
 C_ASSERT(USB_BFF_EVENT_POLICY_ERROR == 9);
 
-EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL UsbBffEvtControlIoDeviceControl;
+static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL UsbBffEvtControlIoDeviceControl;
+static EVT_WDF_OBJECT_CONTEXT_CLEANUP UsbBffEvtControlCleanup;
+static EVT_WDF_OBJECT_CONTEXT_DESTROY UsbBffEvtControlDestroy;
+static NTSTATUS UsbBffpControlDeviceCreate(_In_ WDFDRIVER Driver, _Out_ WDFDEVICE *Device);
 
 #ifdef ALLOC_PRAGMA
-#pragma alloc_text(PAGE, UsbBffControlDeviceCreate)
+#pragma alloc_text(PAGE, UsbBffControlInitialize)
+#pragma alloc_text(PAGE, UsbBffControlDeviceAcquire)
+#pragma alloc_text(PAGE, UsbBffControlDeviceRelease)
+#pragma alloc_text(PAGE, UsbBffEvtControlCleanup)
+#pragma alloc_text(PAGE, UsbBffEvtControlDestroy)
+#pragma alloc_text(PAGE, UsbBffpControlDeviceCreate)
 #pragma alloc_text(PAGE, UsbBffEvtControlIoDeviceControl)
 #endif
 
@@ -538,6 +551,8 @@ UsbBffpEnumDevices(
     return enumStatus;
 }
 
+static volatile LONG UsbBffControlStopping;     // set while the control device is being deleted
+
 VOID
 UsbBffEvtControlIoDeviceControl(
     _In_ WDFQUEUE   Queue,
@@ -555,6 +570,12 @@ UsbBffEvtControlIoDeviceControl(
     UNREFERENCED_PARAMETER(InputBufferLength);
 
     PAGED_CODE();
+
+    if (InterlockedCompareExchange(&UsbBffControlStopping, 0, 0) != 0)
+    {
+        WdfRequestComplete(Request, STATUS_DEVICE_REMOVED);
+        return;
+    }
 
     switch (IoControlCode)
     {
@@ -602,10 +623,147 @@ UsbBffEvtControlIoDeviceControl(
 // Control device creation
 // ---------------------------------------------------------------------------
 
+static WDFWAITLOCK UsbBffControlLock;
+static WDFDRIVER UsbBffControlDriver;
+static WDFDEVICE UsbBffControlDevice;
+static LONG UsbBffControlRefs;
+static KEVENT UsbBffControlGoneEvent;   // signaled while no control device exists
+
 _Use_decl_annotations_
 NTSTATUS
-UsbBffControlDeviceCreate(
+UsbBffControlInitialize(
     WDFDRIVER Driver
+    )
+{
+    WDF_OBJECT_ATTRIBUTES attributes;
+
+    PAGED_CODE();
+
+    UsbBffControlDriver = Driver;
+    UsbBffControlDevice = NULL;
+    UsbBffControlRefs = 0;
+    KeInitializeEvent(&UsbBffControlGoneEvent, NotificationEvent, TRUE);
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = Driver;
+    return WdfWaitLockCreate(&attributes, &UsbBffControlLock);
+}
+
+_Use_decl_annotations_
+VOID
+UsbBffControlDeviceAcquire(
+    VOID
+    )
+{
+    PAGED_CODE();
+
+    WdfWaitLockAcquire(UsbBffControlLock, NULL);
+    UsbBffControlRefs++;
+    if (UsbBffControlDevice == NULL)
+    {
+        // Not fatal: the filter works without the control device. A later filter device
+        // retries the creation.
+        NTSTATUS status = UsbBffpControlDeviceCreate(UsbBffControlDriver, &UsbBffControlDevice);
+        if (NT_SUCCESS(status))
+        {
+            KeClearEvent(&UsbBffControlGoneEvent);
+            InterlockedExchange(&UsbBffControlStopping, 0);
+        }
+        else
+        {
+            UsbBffControlDevice = NULL;
+            USBBFF_LOG(("%s: control device creation failed: %x\n", __FUNCTION__, status));
+        }
+    }
+    if (UsbBffControlDevice != NULL)
+    {
+        USBBFF_LOG(("%s: refs=%ld device=%p\n", __FUNCTION__, UsbBffControlRefs, UsbBffControlDevice));
+    }
+    WdfWaitLockRelease(UsbBffControlLock);
+}
+
+_Use_decl_annotations_
+VOID
+UsbBffControlDeviceRelease(
+    VOID
+    )
+{
+    WDFDEVICE device = NULL;
+
+    PAGED_CODE();
+
+    WdfWaitLockAcquire(UsbBffControlLock, NULL);
+    if (--UsbBffControlRefs == 0)
+    {
+        device = UsbBffControlDevice;
+        UsbBffControlDevice = NULL;
+    }
+    USBBFF_LOG(("%s: refs=%ld, deleting=%d\n", __FUNCTION__, UsbBffControlRefs, device != NULL));
+    WdfWaitLockRelease(UsbBffControlLock);
+
+    // The OS cannot unload the driver until the control device is deleted. Delete it outside
+    // the lock: the cleanup callback below must not wait for it.
+    if (device != NULL)
+    {
+        LARGE_INTEGER timeout;
+
+        // From now on every IOCTL fails, so that clients that poll (for example a console in
+        // watch mode) notice the removal and close their handles.
+        InterlockedExchange(&UsbBffControlStopping, 1);
+
+        // Pended GET_EVENTS requests are completed first, so that blocked clients close
+        // their handles. The OS cannot unload the driver while the control device exists,
+        // and the unload decision is taken when the last device is removed.
+        UsbBffEventShutdown();
+        WdfObjectDelete(device);
+        USBBFF_LOG(("%s: WdfObjectDelete returned\n", __FUNCTION__));
+
+        // Bounded wait: if a client keeps its handle open, the device is destroyed later and
+        // the driver stays loaded (without devices) until then.
+        timeout.QuadPart = -(3LL * 10LL * 1000LL * 1000LL);     // 3 seconds
+        if (KeWaitForSingleObject(&UsbBffControlGoneEvent, Executive, KernelMode,
+                                  FALSE, &timeout) == STATUS_TIMEOUT)
+        {
+            USBBFF_LOG(("%s: control device still referenced; driver unload is deferred\n",
+                        __FUNCTION__));
+        }
+    }
+}
+
+_Use_decl_annotations_
+static VOID
+UsbBffEvtControlCleanup(
+    _In_ WDFOBJECT Object
+    )
+{
+    USBBFF_LOG(("%s: enter\n", __FUNCTION__));
+    UNREFERENCED_PARAMETER(Object);
+
+    PAGED_CODE();
+
+    // Stops the event subsystem from touching the work item and queue that are children of
+    // this device.
+    UsbBffEventShutdown();
+    USBBFF_LOG(("%s: leave\n", __FUNCTION__));
+}
+
+_Use_decl_annotations_
+static VOID
+UsbBffEvtControlDestroy(
+    _In_ WDFOBJECT Object
+    )
+{
+    UNREFERENCED_PARAMETER(Object);
+
+    USBBFF_LOG(("%s\n", __FUNCTION__));
+    KeSetEvent(&UsbBffControlGoneEvent, IO_NO_INCREMENT, FALSE);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS
+UsbBffpControlDeviceCreate(
+    _In_ WDFDRIVER Driver,
+    _Out_ WDFDEVICE *Out
     )
 {
     DECLARE_CONST_UNICODE_STRING(deviceName, L"\\Device\\UsbBffClient");
@@ -643,7 +801,8 @@ UsbBffControlDeviceCreate(
     // PASSIVE_LEVEL callbacks: the inventory uses a wait lock.
     WDF_OBJECT_ATTRIBUTES_INIT(&deviceAttr);
     deviceAttr.ExecutionLevel = WdfExecutionLevelPassive;
-
+    deviceAttr.EvtCleanupCallback = UsbBffEvtControlCleanup;
+    deviceAttr.EvtDestroyCallback = UsbBffEvtControlDestroy;
     status = WdfDeviceCreate(&init, &deviceAttr, &device);
     if (!NT_SUCCESS(status))
     {
@@ -688,6 +847,7 @@ UsbBffControlDeviceCreate(
     }
 
     WdfControlFinishInitializing(device);
+    *Out = device;
     return STATUS_SUCCESS;
 
 Cleanup:

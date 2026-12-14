@@ -117,8 +117,11 @@ UsbBffEvtDriverUnload(
 
     PAGED_CODE();
 
+    // The control device is deleted when the last filter device is removed, so it cannot exist
+    // here. The policy store is intentionally retained (D4) so that the LKG can be used.
     // The installed policy is the only pool allocation that outlives the child devices.
     UsbBffPolicyRemove();
+    USBBFF_LOG(("%s: driver unloaded\n", __FUNCTION__));
 }
 
 _Use_decl_annotations_
@@ -214,12 +217,13 @@ DriverEntry(
         return status;
     }
 
-    // The control device only makes the inventory observable. Failing to create it must not
-    // prevent the filter itself from working, so the error is logged and ignored.
-    status = UsbBffControlDeviceCreate(driver);
+    // The control device is created when the first filter device is added and deleted with
+    // the last one, because the OS cannot unload the driver while a control device exists.
+    status = UsbBffControlInitialize(driver);
     if (!NT_SUCCESS(status))
     {
-        USBBFF_LOG(("%s: control device creation failed: %x\n", __FUNCTION__, status));
+        USBBFF_LOG(("%s: control initialization failed: %x\n", __FUNCTION__, status));
+        return status;
     }
 
     // TODO(M1): switch USBBFF_LOG to WPP tracing.

@@ -20,11 +20,41 @@ Environment:
 #include "UsbBffClient.h"
 #include "..\..\shared\UsbBffProtocol.h"
 
+// Marks the filter devices that hold a reference to the control device, so that a failed
+// creation cannot release a reference that was never taken.
+typedef struct _USBBFF_FILTER_CONTEXT
+{
+    BOOLEAN HoldsControlRef;
+} USBBFF_FILTER_CONTEXT, *PUSBBFF_FILTER_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(USBBFF_FILTER_CONTEXT, UsbBffGetFilterContext)
+
+static EVT_WDF_OBJECT_CONTEXT_CLEANUP UsbBffEvtFilterCleanup;
+
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, UsbBffCreateDevice)
 #pragma alloc_text(PAGE, UsbBffDeviceAdd)
 #pragma alloc_text(PAGE, UsbBffDeviceRemove)
+#pragma alloc_text(PAGE, UsbBffEvtFilterCleanup)
 #endif
+
+_Use_decl_annotations_
+static VOID
+UsbBffEvtFilterCleanup(
+    _In_ WDFOBJECT Object
+    )
+{
+    PUSBBFF_FILTER_CONTEXT ctx = UsbBffGetFilterContext(Object);
+
+    PAGED_CODE();
+
+    USBBFF_LOG(("%s: holdsRef=%d\n", __FUNCTION__, ctx->HoldsControlRef));
+    if (ctx->HoldsControlRef)
+    {
+        ctx->HoldsControlRef = FALSE;
+        UsbBffControlDeviceRelease();
+    }
+}
 
 _Use_decl_annotations_
 NTSTATUS
@@ -64,7 +94,8 @@ Routine Description:
 
     WdfFdoInitSetFilter(DeviceInit);
 
-    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, USBBFF_FILTER_CONTEXT);
+    attributes.EvtCleanupCallback = UsbBffEvtFilterCleanup;
 
     status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
     if (!NT_SUCCESS(status))
@@ -72,6 +103,10 @@ Routine Description:
         USBBFF_LOG(("%s: WdfDeviceCreate failed: %x\n", __FUNCTION__, status));
         return status;
     }
+
+    // The control device exists only while a filter device does.
+    UsbBffControlDeviceAcquire();
+    UsbBffGetFilterContext(device)->HoldsControlRef = TRUE;
 
     // BFF needs a parent context (child list and lock) on the upper-filter device.
     status = BffAllocateContext(device);

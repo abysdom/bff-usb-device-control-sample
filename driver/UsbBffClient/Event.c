@@ -41,6 +41,7 @@ EVT_WDF_WORKITEM UsbBffEvtDrainEvents;
 #pragma alloc_text(PAGE, UsbBffEventSetWaitQueue)
 #pragma alloc_text(PAGE, UsbBffEventGet)
 #pragma alloc_text(PAGE, UsbBffEvtDrainEvents)
+#pragma alloc_text(PAGE, UsbBffEventShutdown)
 #endif
 
 static VOID
@@ -48,13 +49,18 @@ UsbBffpQueueDrain(
     VOID
     )
 {
-    WDFWORKITEM item = UsbBffEvents.DrainItem;
+    if (UsbBffEvents.Lock == NULL)
+    {
+        return;
+    }
 
-    if (item != NULL &&
+    WdfSpinLockAcquire(UsbBffEvents.Lock);
+    if (UsbBffEvents.DrainItem != NULL &&
         InterlockedCompareExchange(&UsbBffEvents.DrainQueued, 1, 0) == 0)
     {
-        WdfWorkItemEnqueue(item);
+        WdfWorkItemEnqueue(UsbBffEvents.DrainItem);
     }
+    WdfSpinLockRelease(UsbBffEvents.Lock);
 }
 
 static VOID
@@ -225,8 +231,11 @@ UsbBffEventSetWaitQueue(
         return status;
     }
 
+    WdfSpinLockAcquire(UsbBffEvents.Lock);
     UsbBffEvents.WaitQueue = WaitQueue;
-    InterlockedExchangePointer((PVOID volatile *)&UsbBffEvents.DrainItem, (PVOID)item);
+    InterlockedExchange(&UsbBffEvents.DrainQueued, 0);
+    UsbBffEvents.DrainItem = item;
+    WdfSpinLockRelease(UsbBffEvents.Lock);
     UsbBffpQueueDrain();
     return STATUS_SUCCESS;
 }
@@ -440,7 +449,7 @@ UsbBffEvtDrainEvents(
             status = UsbBffpCopyEventsToRequest(request, &information);
             if (status == STATUS_NO_MORE_ENTRIES)
             {
-                status = WdfRequestForwardToIoQueue(request, UsbBffEvents.WaitQueue);
+                status = WdfRequestRequeue(request);
                 if (!NT_SUCCESS(status))
                 {
                     WdfRequestComplete(request, status);
@@ -455,6 +464,7 @@ UsbBffEvtDrainEvents(
                 WdfRequestCompleteWithInformation(request, status, information);
             }
         }
+        USBBFF_LOG(("%s: queued=%lu requeued=%lu\n", __FUNCTION__, queued, requeued));
     }
 
     // Events posted while this item was running could not queue it again; look for them now.
@@ -471,6 +481,7 @@ UsbBffEvtDrainEvents(
         {
             UsbBffpQueueDrain();
         }
+        USBBFF_LOG(("%s: pending=%lu requeued=%lu sequenceChanged=%d\n", __FUNCTION__, pending, requeued, sequenceChanged));
     }
 }
 
@@ -568,4 +579,42 @@ UsbBffContextCasEnforcement(
         UsbBffContextNoteDecision(Ctx);
     }
     return previous;
+}
+
+_Use_decl_annotations_
+VOID
+UsbBffEventShutdown(
+    VOID
+    )
+{
+    WDFWORKITEM item;
+    WDFQUEUE queue;
+
+    PAGED_CODE();
+
+    if (UsbBffEvents.Lock == NULL)
+    {
+        return;
+    }
+
+    // After this, posting an event only writes to the ring, and a new waiting GET_EVENTS is
+    // refused (UsbBffEventGet returns STATUS_DEVICE_NOT_READY).
+    WdfSpinLockAcquire(UsbBffEvents.Lock);
+    item = UsbBffEvents.DrainItem;
+    UsbBffEvents.DrainItem = NULL;
+    queue = UsbBffEvents.WaitQueue;
+    UsbBffEvents.WaitQueue = NULL;
+    WdfSpinLockRelease(UsbBffEvents.Lock);
+
+    if (item != NULL)
+    {
+        WdfWorkItemFlush(item);
+    }
+
+    if (queue != NULL)
+    {
+        // Completes every pended GET_EVENTS with STATUS_CANCELLED, so that a blocked client
+        // closes its handle instead of keeping the control device (and the driver) alive.
+        WdfIoQueuePurgeSynchronously(queue);
+    }
 }

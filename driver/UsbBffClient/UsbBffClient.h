@@ -656,8 +656,28 @@ UsbBffEnforcementReevaluateByPdo(
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
-UsbBffControlDeviceCreate(
+UsbBffControlInitialize(
     _In_ WDFDRIVER Driver
+    );
+
+// Called when a hub filter device is created and when it is cleaned up. The control device
+// exists only while at least one filter device does, so the driver can be unloaded.
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+UsbBffControlDeviceAcquire(
+    VOID
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+UsbBffControlDeviceRelease(
+    VOID
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+UsbBffEventShutdown(
+    VOID
     );
 
 // ---------------------------------------------------------------------------
