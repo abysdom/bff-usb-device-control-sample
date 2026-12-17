@@ -17,6 +17,7 @@ DWORD DriverClientGetVersion(DRIVER_CLIENT *Client, USB_BFF_VERSION_V1 *Version)
 DWORD DriverClientGetCapabilities(DRIVER_CLIENT *Client, USB_BFF_CAPABILITIES_V3 *Capabilities);
 DWORD DriverClientGetPolicy(DRIVER_CLIENT *Client, USB_BFF_POLICY_SUMMARY_V3 *Summary);
 DWORD DriverClientSetPolicy(DRIVER_CLIENT *Client, const void *Blob, DWORD Size);
+DWORD DriverClientSetPolicyEx(DRIVER_CLIENT *Client, const void *Blob, DWORD Size, ULONG Flags);
 DWORD DriverClientRemovePolicy(DRIVER_CLIENT *Client);
 DWORD DriverClientEnumDevices(DRIVER_CLIENT *Client, PUSB_BFF_ENUM_DEVICES_OUTPUT_V2 *Out);
 

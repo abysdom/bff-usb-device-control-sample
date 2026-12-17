@@ -107,6 +107,23 @@ DWORD DriverClientSetPolicy(DRIVER_CLIENT *Client, const void *Blob, DWORD Size)
     return DriverIoctl(Client, IOCTL_USB_BFF_SET_POLICY, (LPVOID)Blob, Size, NULL, 0, NULL);
 }
 
+DWORD DriverClientSetPolicyEx(DRIVER_CLIENT *Client, const void *Blob, DWORD Size, ULONG Flags)
+{
+    PUSB_BFF_POLICY_HEADER_V2 Policy;
+    PVOID Copy;
+    DWORD Error;
+
+    if (Blob == NULL || Size < FIELD_OFFSET(USB_BFF_POLICY_HEADER_V2, Rules)) return ERROR_INVALID_DATA;
+    Copy = malloc(Size);
+    if (Copy == NULL) return ERROR_OUTOFMEMORY;
+    CopyMemory(Copy, Blob, Size);
+    Policy = (PUSB_BFF_POLICY_HEADER_V2)Copy;
+    Policy->Flags = Flags;
+    Error = DriverIoctl(Client, IOCTL_USB_BFF_SET_POLICY, Copy, Size, NULL, 0, NULL);
+    free(Copy);
+    return Error;
+}
+
 DWORD DriverClientRemovePolicy(DRIVER_CLIENT *Client)
 {
     return DriverIoctl(Client, IOCTL_USB_BFF_REMOVE_POLICY, NULL, 0, NULL, 0, NULL);

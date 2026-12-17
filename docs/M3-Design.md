@@ -481,6 +481,9 @@ DWORD DriverClientGetVersion(_In_ DRIVER_CLIENT *C, _Out_ USB_BFF_VERSION_V1 *V)
 DWORD DriverClientGetCapabilities(_In_ DRIVER_CLIENT *C, _Out_ USB_BFF_CAPABILITIES_V3 *Caps);
 DWORD DriverClientGetPolicy(_In_ DRIVER_CLIENT *C, _Out_ USB_BFF_POLICY_SUMMARY_V3 *S);
 DWORD DriverClientSetPolicy(_In_ DRIVER_CLIENT *C, _In_ const VOID *Blob, _In_ DWORD Size);
+// Same, with the header Flags set on a private copy (USB_BFF_SET_POLICY_FORCE). The size check
+// uses FIELD_OFFSET(USB_BFF_POLICY_HEADER_V2, Rules): a policy without rules is valid.
+DWORD DriverClientSetPolicyEx(_In_ DRIVER_CLIENT *C, _In_ const VOID *Blob, _In_ DWORD Size, _In_ ULONG Flags);
 DWORD DriverClientRemovePolicy(_In_ DRIVER_CLIENT *C);
 DWORD DriverClientEnumDevices(_In_ DRIVER_CLIENT *C, _Outptr_ PUSB_BFF_ENUM_DEVICES_OUTPUT_V2 *Out);
 
@@ -511,27 +514,58 @@ typedef struct _POLICY_SOURCE
 } POLICY_SOURCE;
 ```
 
-Sample 提供 `FilePolicySource`：以 `PolicyTextLoadFile` 讀取，`ChangeEvent` 由 `FindFirstChangeNotificationW`（監看目錄）提供，變更後 debounce 500 ms 再讀取，避免讀到寫到一半的檔案。
+Sample 提供 `FilePolicySource`：以 `PolicyTextLoadFile` 讀取。wire blob 的長度檢查使用 `FIELD_OFFSET(USB_BFF_POLICY_HEADER_V2, Rules)`，沒有任何規則的 policy 是有效的。
 
-**同步演算法**（`PolicySyncReconcile`，於啟動、檔案變更、重新連線後執行）
+**同步演算法**（`PolicySyncReconcile`，於啟動、policy 檔變更、`EventPump` 每次連上 driver 之後執行）
 
 ```text
 1. summary = GetPolicy()                      // PolicyId, PolicyVersion, Source, Present
-2. src     = Fetch()                          // on parse failure: log, keep the installed policy, stop
+2. src     = Fetch()                          // on failure (missing file, parse error): log, keep the
+                                              // installed policy, return success; not retried until the
+                                              // source changes
 3. if !summary.Present                        -> push src
 4. else if src.Id == summary.Id and src.Version == summary.Version
-                                              -> nothing to do (idempotent; this is the LKG case)
+                                              -> same policy (idempotent; this is the LKG case);
+                                                 push again (with FORCE) only if LkgPersisted == 0
+                                                 AND the driver reports LkgEnabled
 5. else if src.Version >  summary.Version     -> push src
 6. else if src.Version <  summary.Version     -> log a warning, do NOT force
-                                                 (policy rollback requires the "force" configuration or
-                                                  an explicit Console command)
+                                                 (policy rollback requires an explicit Console command)
 7. else (same version, different id)          -> log a warning, do NOT push
 ```
 
 - Service 重新啟動時，driver 通常已經從 LKG 取得同一份 policy，步驟 4 使它不會重複推送，也就不會觸發不必要的 `ReevaluateAll`。
-- 推送失敗的處置：`STATUS_REVISION_MISMATCH` 視為步驟 6 的情況；其他錯誤記錄後以指數退避重試（1、2、4、…、60 秒）。
-- 推送成功後比對 `GetPolicy` 的 `LkgPersisted`；為 0 時記錄警告，並於下次 reconcile 再推一次（以相同 version 與 `force` 旗標重送，使 driver 重新持久化）。
+- `EnableLkg = 0` 時 `LkgPersisted` 永遠為 0，這是預期狀態：以 `GET_CAPABILITIES` 的 `LkgEnabled` 判斷，不得因此每次都重推。
+- 推送被拒（`ERROR_REVISION_MISMATCH`，輸給較新的 policy）視為步驟 6，不是失敗；其他錯誤由呼叫端以指數退避重試（1、2、4、…、60 秒）。
+- 推送成功後比對 `GetPolicy` 的 `LkgPersisted`；為 0（且 LKG 已啟用）時只記錄警告，由下一次 reconcile 以步驟 4 重推，不當場重送。
+- 步驟 6、7 的警告以 (PolicyId, Version, 種類) 去重，同一情況只記錄一次，不隨每次 reconcile 重複。
+- `PolicySyncReconcile` 以一把 lock 序列化：`EventPump` 重連與檔案監看兩條執行緒都會呼叫它，沒有這把 lock 時，兩者可能同時看到「沒有 policy」而各推送一次。
 - 本設計**沒有任何地方讓 kernel 等待 service**（Spec §14）。Service 停止時 driver 持續使用目前的 policy（來源是 `IOCTL` 或 `LKG`）。
+
+**檔案監看（`PolicySyncStart`）是事件驅動，不是輪詢**
+
+```text
+open the directory change notification ONCE, before the first read (kept open between runs)
+last = stamp(policy file)                     // exists, size, last write time
+NeedSync = TRUE
+loop:
+  if the notification is not open: try to open it (the directory may not exist yet)
+  if NeedSync:  SyncOnce()                    // open driver, verify protocol >= 3, reconcile, close
+                success -> NeedSync = FALSE, backoff = 1 s
+                failure -> log, wait `backoff` (doubling up to ReconnectMaxMs), retry
+  wait on {stop event, notification}
+        timeout: INFINITE once synced; 5 s polling if no notification could be opened
+  on notification: debounce 500 ms (stop aware), FindNextChangeNotification
+  now = stamp(policy file); if now != last: last = now, NeedSync = TRUE
+```
+
+- **只有 policy 檔自己的變更才會觸發同步：** 目錄監看是以目錄為單位，`events.jsonl` 預設與 `policy.txt` 在同一目錄，每寫一筆事件都會通知。收到通知後比對 policy 檔的存在、大小與最後寫入時間，沒有改變就忽略。
+- **通知 handle 只開一次，且早於第一次讀檔：** 重複關閉再開啟會漏掉兩者之間發生的變更；先開啟再讀檔，讀檔期間的變更不會遺失。
+- **`FindNextChangeNotification` 在 debounce 之後、讀取檔案戳記之前呼叫**，之後的變更會再次觸發通知。
+- 檔案寫到一半時讀到的內容通常是解析錯誤（記錄、不致命）；寫完後的最後一次變更會再次觸發同步，所以最終內容會被套用。
+- 同步只在「需要」時才連線 driver；driver 重新載入由 `EventPump` 偵測（`LoadId` 變化），它連上之後的 reconcile 負責把 policy 送進新載入的 driver。
+
+**安全前提：** service 讀取 `policy.txt` 並推給 driver，能寫入該檔的人就能決定 policy（例如封鎖所有裝置）。`%ProgramData%\UsbDeviceControl\` 目錄的 ACL 必須僅授予 SYSTEM 與 Administrators 寫入；service 自己建立目錄時已如此設定，但目錄若先由其他程序建立就不是，由階段 6 的安裝腳本負責設定。
 
 ### 6.4 事件讀取
 
@@ -627,7 +661,7 @@ JSON 範例：
 | 2 | `PolicyStore.c`；`EnableLkg`；V3 summary；`REMOVE_POLICY` 刪 LKG | 重新開機後第一個插入的裝置即被 policy 管制（無 no-policy window）；壞 LKG 不影響開機並出現 `POLICY_ERROR`；`SET_POLICY` 後立即強制重開機，LKG 仍存在 |
 | 2.5 | 控制裝置生命週期（D10）：`UsbBffControlInitialize`／`Acquire`／`Release`、filter 裝置的 cleanup、`UsbBffEventShutdown`（含 purge）、`UsbBffControlStopping`、`UsbBffControlGoneEvent` 與有限等待 | 無 client、service 單獨運作、Console `events -f` 單獨運作、Console `-w` 單獨運作，各種情況下 `pnputil /delete-driver ... /uninstall /force` 後都出現 `UsbBffEvtControlCleanup`、`UsbBffEvtControlDestroy` 與 `UsbBffEvtDriverUnload`，且沒有 `driver unload is deferred` 警告；client 分別收到 995（`ERROR_OPERATION_ABORTED`）或 1617（`ERROR_DEVICE_REMOVED`）後結束或重連；重新安裝後 `LoadId` 改變；Driver Verifier 下無洩漏 |
 | 3 | `PolicyText` 抽出；Service 骨架；`DriverClient`；`EventPump`、JSONL sink | Service 運作超過 1 分鐘仍為 `RUNNING`；有等待中的 `GET_EVENTS` 時 `sc stop` 數秒內停止；driver 重新載入後自動重連、`LoadId` 變化被偵測並重新輸出快照；重連到同一個 driver load 不產生重複 `seq`；`events.jsonl` 可被標準 JSON 解析器讀取 |
-| 4 | `PolicySync`；檔案監看；步驟 4～7 的版本規則 | 編輯 `policy.txt` 後數秒內生效；service 重啟不重複推送 |
+| 4 | `PolicySync`；檔案監看；步驟 4～7 的版本規則 | 編輯 `policy.txt` 後數秒內生效；service 重啟不重複推送、不產生新的 `POLICY_CHANGED`；版本調低只記錄一次警告；只寫 `events.jsonl` 不觸發 policy 重新讀取；沒有任何規則的 policy 可成功推送；`EnableLkg = 0` 時不會每次 reconcile 都重推 |
 | 5 | IPC；Console 改走 service | 無 admin 的使用者連不上 pipe；`POLICY_APPLY` 錯誤訊息含行號 |
 | 6 | 文件（Spec §15.2、§19、§20 更新）、安裝腳本、測試矩陣 | 見 §9 |
 
@@ -639,7 +673,7 @@ JSON 範例：
 - **持久化競態：** 兩個執行緒同時 `SET_POLICY`（不同版本），結果與 LKG 必須一致；持久化期間 `REMOVE_POLICY`。
 - **事件：** 256 筆溢位與 `LostCount`；多個讀取者；等待中的 request 被取消、handle 關閉；DISPATCH_LEVEL 路徑（cycle port 完成）在 Driver Verifier 下無警告；composite 的 `FailCallback` 路徑與快取命中路徑各自的事件序列。
 - **控制裝置生命週期（D10）：** 以 `pnputil /delete-driver <oemNN.inf> /uninstall /force` 移除所有 hub filter 裝置（不要停用主控制器，見 §4.5），依序測：無 client；只有 service；只有 Console `--direct events -f`；只有 Console `-w`；service 與 Console 同時運作。每種情況確認控制裝置被刪除、driver 卸載（`UsbBffEvtDriverUnload`）、client 的錯誤碼正確；重新安裝後控制裝置重新建立、service 自動重連並偵測到 `LoadId` 變化；反覆安裝與卸載；卸載同時反覆 `policy set`；卸載前後 `policy show` 確認 LKG 仍在。`sc stop UsbBffClient` 在 filter 裝置存在時回傳 1052 屬預期，不列為失敗。
-- **Service：** 停止時有等待中的 `GET_EVENTS`；driver 在 service 運作中被重新載入；policy 檔寫到一半被讀取；版本倒退、同版本不同 Id；JSON 日誌輪替；非 Administrators 開啟 pipe 與開啟 driver 皆被拒絕。
+- **Service：** 停止時有等待中的 `GET_EVENTS`；driver 在 service 運作中被重新載入；policy 檔寫到一半被讀取；版本倒退、同版本不同 Id（警告只記錄一次）；沒有任何規則的 policy；policy 檔不存在或內容無效時不影響已安裝的 policy；`EnableLkg = 0` 下不重複推送；`EventPump` 重連與檔案變更同時發生時只推送一次；JSON 日誌輪替；非 Administrators 開啟 pipe 與開啟 driver 皆被拒絕。
 - 全程 Driver Verifier，xHCI 環境（沿用 M1 §9 的限制）。
 
 **待驗證（接續 S20）**
@@ -663,3 +697,4 @@ JSON 範例：
 6. 控制裝置只在 filter 裝置存在時才存在：開機初期 service 可能連不上（以退避重試處理，最長 60 秒），且 driver 重新載入期間管理介面短暫消失。這是 D10 的代價，換取 driver 可卸載。
 7. 控制裝置重建時若舊物件仍被 handle 持有，新建立會因名稱衝突失敗；目前只記錄並於下一個 filter 裝置加入時重試。service 與 Console 在失敗（995 或 1617）後會關閉 handle，通常不會卡住。
 8. 移除最後一個 filter 裝置時，`UsbBffControlDeviceRelease` 會在 PnP 流程中最多等待 3 秒。client 正常回應時等待很短；若有程式持有 handle 且不回應，等滿 3 秒後 driver 會暫時殘留（沒有裝置、不會重新執行 `DriverEntry`、`LoadId` 不變），直到該程式關閉 handle。
+9. Policy 檔的寫入權限等同於 policy 的決定權：目錄 ACL 若被放寬，一般使用者就能注入 policy。service 不驗證檔案簽章（廠商責任，見風險 1）。

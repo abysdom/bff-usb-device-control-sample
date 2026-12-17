@@ -1,6 +1,7 @@
 #include "EventPump.h"
 #include "DriverClient.h"
 #include "EventSink.h"
+#include "PolicySync.h"
 #include "Common.h"
 
 #define EVENTS_PER_READ 32
@@ -13,6 +14,20 @@ typedef struct _PUMP_STATE
     BOOL HaveLoadId;
     ULONGLONG After;
 } PUMP_STATE;
+
+typedef struct _POLICY_SYNC_THREAD_CONTEXT
+{
+    HANDLE StopEvent;
+    const SERVICE_CONFIG *Config;
+} POLICY_SYNC_THREAD_CONTEXT;
+
+static DWORD WINAPI PolicySyncThreadEntry(LPVOID Context)
+{
+    POLICY_SYNC_THREAD_CONTEXT *Sync = (POLICY_SYNC_THREAD_CONTEXT *)Context;
+    DWORD Result = PolicySyncStart(Sync->StopEvent, Sync->Config);
+    free(Sync);
+    return Result;
+}
 
 static ULONGLONG StartAfter(const USB_BFF_GET_EVENTS_OUTPUT_V3 *Header)
 {
@@ -44,7 +59,8 @@ static DWORD RunConnection(
     HANDLE StopEvent,
     const EVENT_SINK *Sink,
     PUMP_STATE *State,
-    BOOL *Healthy)
+    BOOL *Healthy,
+    const SERVICE_CONFIG *Config)
 {
     USB_BFF_VERSION_V1 Version;
     PUSB_BFF_GET_EVENTS_OUTPUT_V3 Probe = NULL;
@@ -76,6 +92,7 @@ static DWORD RunConnection(
     free(Probe);
 
     *Healthy = TRUE;
+    PolicySyncReconcileFile(Client, Config->PolicyPath);
     EmitSnapshot(Client, Sink, &State->LoadId);
 
     for (;;)
@@ -127,6 +144,8 @@ DWORD EventPumpStart(HANDLE StopEvent, const SERVICE_CONFIG *Config)
     JSONL_SINK Jsonl;
     EVENT_SINK Sink;
     PUMP_STATE State;
+    HANDLE PolicySyncThread;
+    POLICY_SYNC_THREAD_CONTEXT *SyncContext;
 
     ZeroMemory(&State, sizeof(State));
     if (JsonlSinkOpen(&Jsonl, Config->EventLogPath,
@@ -136,6 +155,19 @@ DWORD EventPumpStart(HANDLE StopEvent, const SERVICE_CONFIG *Config)
         SvcLog(L"Cannot open the event log; event output continues without a file.");
     }
     JsonlSinkGetInterface(&Jsonl, &Sink);
+    SyncContext = (POLICY_SYNC_THREAD_CONTEXT *)calloc(1, sizeof(*SyncContext));
+    if (SyncContext == NULL)
+    {
+        PolicySyncThread = NULL;
+    }
+    else
+    {
+        SyncContext->StopEvent = StopEvent;
+        SyncContext->Config = Config;
+        PolicySyncThread = CreateThread(
+            NULL, 0, PolicySyncThreadEntry, SyncContext, 0, NULL);
+        if (PolicySyncThread == NULL) free(SyncContext);
+    }
 
     for (;;)
     {
@@ -145,7 +177,7 @@ DWORD EventPumpStart(HANDLE StopEvent, const SERVICE_CONFIG *Config)
 
         if (Error == ERROR_SUCCESS)
         {
-            Error = RunConnection(Client, StopEvent, &Sink, &State, &Healthy);
+            Error = RunConnection(Client, StopEvent, &Sink, &State, &Healthy, Config);
             DriverClientClose(Client);
         }
 
@@ -161,6 +193,12 @@ DWORD EventPumpStart(HANDLE StopEvent, const SERVICE_CONFIG *Config)
         if (Backoff > Config->ReconnectMaxMs) Backoff = Config->ReconnectMaxMs;
     }
 
+    if (PolicySyncThread != NULL)
+    {
+        if (WaitForSingleObject(PolicySyncThread, 10000) == WAIT_TIMEOUT)
+            SvcLog(L"Policy sync thread did not stop within 10 seconds.");
+        CloseHandle(PolicySyncThread);
+    }
     Sink.Close(Sink.Ctx);
     return ERROR_SUCCESS;
 }
