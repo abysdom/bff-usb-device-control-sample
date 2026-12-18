@@ -2,6 +2,7 @@
 #include "DriverClient.h"
 #include "EventSink.h"
 #include "PolicySync.h"
+#include "Ipc.h"
 #include "Common.h"
 
 #define EVENTS_PER_READ 32
@@ -124,6 +125,7 @@ static DWORD RunConnection(
         for (i = 0; i < Out->ReturnedCount; i++)
         {
             Sink->Write(Sink->Ctx, &Out->LoadId, &Out->Entries[i]);
+            IpcRecordEvent(&Out->LoadId, &Out->Entries[i]);
             State->After = Out->Entries[i].Sequence;
         }
 

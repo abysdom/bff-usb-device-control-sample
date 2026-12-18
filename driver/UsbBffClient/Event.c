@@ -126,6 +126,9 @@ UsbBffpPost(
     {
         UsbBffEvents.Count++;
     }
+    USBBFF_LOG(("%s: Event posted@%lu: seq=%llu type=%lu vid=%04X pid=%04X category=%lu enforcement=%lu decision=%lu restartRequired=%lu\n", __FUNCTION__, index,
+        Event->Sequence, Event->Type, Event->VID, Event->PID, Event->Category,
+        Event->Enforcement, Event->Decision, Event->RestartRequired));
     UsbBffEvents.Ring[index] = *Event;
     WdfSpinLockRelease(UsbBffEvents.Lock);
 

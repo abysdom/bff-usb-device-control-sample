@@ -69,6 +69,7 @@
     <ClCompile Include="EventPump.c" />
     <ClCompile Include="EventSink.c" />
     <ClCompile Include="PolicySync.c" />
+    <ClCompile Include="Ipc.c" />
     <ClCompile Include="..\..\shared\PolicyText.c" />
   </ItemGroup>
   <ItemGroup>
@@ -77,6 +78,7 @@
     <ClInclude Include="DriverClient.h" />
     <ClInclude Include="EventPump.h" />
     <ClInclude Include="EventSink.h" />
+    <ClInclude Include="Ipc.h" />
     <ClInclude Include="PolicySync.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

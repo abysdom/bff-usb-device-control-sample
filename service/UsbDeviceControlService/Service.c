@@ -2,6 +2,7 @@
 #include "Common.h"
 #include "Config.h"
 #include "EventPump.h"
+#include "Ipc.h"
 
 static SERVICE_STATE g_Service;
 static HANDLE g_ConsoleStopEvent;
@@ -71,6 +72,10 @@ static void WINAPI ServiceMain(DWORD Argc, LPWSTR *Argv)
     if (ConfigLoad(&g_Config) != ERROR_SUCCESS)
         SvcLog(L"Configuration load failed; using defaults.");
     ReportStatus(SERVICE_RUNNING, NO_ERROR, 0, 0);
+    if (IpcStart(g_Service.StopEvent) != ERROR_SUCCESS)
+    {
+        SvcLog(L"Named pipe IPC could not start.");
+    }
     g_PumpThread = CreateThread(NULL, 0, PumpThread, &g_Config, 0, NULL);
     if (g_PumpThread == NULL)
     {
@@ -96,6 +101,7 @@ static void WINAPI ServiceMain(DWORD Argc, LPWSTR *Argv)
 
     // The bounded wait applies only after the stop request (M3-Design 6.6).
     SetEvent(g_Service.StopEvent);
+    IpcStop();
     if (!PumpExited && WaitForSingleObject(g_PumpThread, 10000) == WAIT_TIMEOUT)
     {
         SvcLog(L"Event pump did not stop within 10 seconds.");
@@ -189,7 +195,12 @@ int wmain(int Argc, WCHAR **Argv)
         {
             SvcLog(L"Configuration load failed; using defaults.");
         }
+        if (IpcStart(StopEvent) != ERROR_SUCCESS)
+        {
+            SvcLog(L"Named pipe IPC could not start.");
+        }
         EventPumpStart(StopEvent, &Config);
+        IpcStop();
         SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);
         g_ConsoleStopEvent = NULL;
         CloseHandle(StopEvent);

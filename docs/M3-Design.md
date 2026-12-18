@@ -626,16 +626,39 @@ JSON 範例：
 
 ### 6.5 IPC（`Ipc.c`）
 
-- Named pipe：`PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE`、`PIPE_REJECT_REMOTE_CLIENTS`，SDDL 為 `D:P(A;;GA;;;SY)(A;;GA;;;BA)`，與 driver control device 一致；訊息大小上限 128 KB，以 `Size` 欄位驗證，不信任長度。
-- 工作執行緒池固定 4 條（連線數少，不需動態）。`EVENTS_AFTER` 以 service 內的 event 與 sink ring 實作 long poll，最長 30 秒。
-- `POLICY_APPLY`：解析（`PolicyTextParse`）→ 失敗則回傳含行號的錯誤 → 成功則**原子寫入** `PolicyPath`（暫存檔 + `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`）→ 推送。如此檔案永遠是 service 認定的權威來源，檔案監看者不會與 IPC 互相衝突。
+**連線與安全**
+
+- Named pipe：`PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE`、`PIPE_REJECT_REMOTE_CLIENTS`，SDDL 為 `D:P(A;;GA;;;SY)(A;;GA;;;BA)`，與 driver control device 一致；訊息大小上限 128 KB。
+- **名稱守衛：** `IpcStart` 以 `FILE_FLAG_FIRST_PIPE_INSTANCE` 建立第一個 overlapped pipe 實例，並交給 worker 接受連線；若名稱已被其他程序佔用則 IPC 不啟動並記錄，不會加入一個由別人控制的 pipe。不可保留無 worker 接受連線的守衛實例，否則 client 可能連上後永遠等不到回應。
+- **所有讀寫都使用 overlapped I/O**：pipe 以 `FILE_FLAG_OVERLAPPED` 建立，每次讀寫都帶自己的 `OVERLAPPED`，同時等待完成、IPC 停止事件與 10 秒逾時，取消後等待完成才釋放緩衝區。不得對 overlapped handle 以 NULL 呼叫 `ReadFile`／`WriteFile`。不使用 `FlushFileBuffers`（client 不讀回應會卡住 worker）。
+- 標頭與 payload 各是一則訊息（message mode）。驗證時**先檢查 `PayloadSize` 是否超過上限**，再核對 `Size == sizeof(header) + PayloadSize`，避免相加溢位；不信任長度。
+- **IPC 使用自己的停止事件**：`IpcStop` 只停止 IPC，不得觸發整個 service 的停止事件，否則 `IpcStart` 中途失敗會使 service 自行結束。
+- 工作執行緒池固定 4 條（連線數少，不需動態）。client 在 `CreateNamedPipe` 與 `ConnectNamedPipe` 之間連上時（`ERROR_PIPE_CONNECTED`）視為已連線，不再等待事件。
+
+**命令**
+
+- `GET_STATUS`：回傳 driver 的 policy summary V3。
+- `ENUM_DEVICES`：代理 driver 的 `ENUM_DEVICES`（V2）。回覆超過 `USB_BFF_SERVICE_MAX_MESSAGE` 時，截斷為放得下的筆數。
+- `EVENTS_AFTER`（long poll）：
+  - service 內的事件 ring 保存 pump 收到的事件，**連同 `LoadId`**；`LoadId` 改變（driver 重新載入）時 ring 重設，因為序號只在同一次載入內可比較。回應含 `LoadId`，client 據此重設自己的 `After`。
+  - `LostCount` 與 driver 相同語意：`AfterSequence` 與第一筆回傳事件之間的缺口，不是累計值。
+  - `TimeoutMs = 0` 表示**不等待**；大於 0 時最長 30 秒。等待以條件變數實作，檢查與睡眠在同一個鎖區段內，所有等待者都會被喚醒；以截止時間而非單次逾時計算。
+  - 同時等待中的長輪詢最多 2 個，超過回 `ERROR_BUSY`，避免占滿 worker。
+- `POLICY_APPLY`：
+  1. 解碼 payload：UTF-16 LE（須有 BOM），否則一律視為 UTF-8（含或不含 BOM），與 `PolicyTextLoadFile` 一致。
+  2. 解析（`PolicyTextParse`），失敗則回傳含行號的錯誤。
+  3. **版本預檢：** 若 driver 已有 policy，且新 policy 的 Id 與版本不是「完全相同」，而新版本不大於已安裝版本，則在寫檔**之前**拒絕（`ERROR_REVISION_MISMATCH`，訊息指出兩個版本），policy 檔不變。
+  4. **原子寫入** `PolicyPath`（暫存檔 + `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`）。IPC 不負責建立目錄（由事件 sink 以受限 ACL 建立）。如此檔案永遠是 service 認定的權威來源，檔案監看者不會與 IPC 互相衝突。
+  5. 推送（`PolicySyncReconcileFile`），之後**重新讀取 driver 的 policy summary 確認 `PolicyId` 與版本相符**。reconcile 在拒絕推送時也回報成功，因此不得只看它的回傳值，否則會回報假成功。
+  6. driver 不可用時，檔案已存，回傳說明「連上 driver 時才會套用」的錯誤。
 - `POLICY_CLEAR`：刪除 `PolicyPath` → `RemovePolicy`（同時刪除 driver 的 LKG）。
+- `POLICY_APPLY` 與 `POLICY_CLEAR` 以同一把鎖序列化。
 
 ### 6.6 停止與安裝
 
 - `SERVICE_CONTROL_STOP` / `SHUTDOWN`：設定 stop event，各執行緒各自取消等待中的 I/O 並結束。**有限時間的等待（10 秒）只適用於收到停止要求之後**；服務正常運作時，主執行緒以 `WaitForMultipleObjects({stop event, pump thread})` 無限等待，否則服務會在啟動 10 秒後自行停止。逾時則記錄並回報 `SERVICE_STOPPED`，此時不得關閉 pump 仍在使用的 stop event 與設定（設定為檔案範圍的靜態變數）。
 - 只有 `SERVICE_RUNNING` 狀態接受 STOP 與 SHUTDOWN 控制碼。
-- `console` 模式以 `SetConsoleCtrlHandler` 在 `CTRL_C_EVENT` 時設定 stop event。
+- `console` 模式以 `SetConsoleCtrlHandler` 在 `CTRL_C_EVENT` 時設定 stop event，並同樣啟動 IPC（失敗只記錄），讓除錯時 Console 工具仍可經 service 運作。
 - 安裝服務時，二進位路徑必須加引號（含空白的未加引號路徑是安全問題）。
 - 啟動類型：自動、延遲啟動無關緊要（driver 已有 LKG）。以 `sc.exe failure` 設定失敗後重新啟動。
 - `scripts/install-service.ps1`、`uninstall-service.ps1`：呼叫 `UsbDeviceControlService.exe install|uninstall`，並建立 `%ProgramData%\UsbDeviceControl\` 目錄，ACL 僅 SYSTEM 與 Administrators 可寫入。
@@ -648,10 +671,17 @@ JSON 範例：
 | `... policy set <file> [force]` | 經 service 的 `POLICY_APPLY`（`force` 僅在直連模式有效，service 模式回報不支援，避免繞過同步規則） |
 | `... policy clear` | `POLICY_CLEAR` |
 | `... policy show` | 顯示 V3 summary（請求時需送出 `{8, V3}`）：來源（`ioctl`/`lkg`）、LKG 是否存在與是否已持久化、最後狀態。**沒有 policy 時也要印出 LKG 欄位**，因為這正是診斷損毀 LKG 時最需要的資訊 |
-| `... events [-f] [--after N]` | 一次列出最近事件；`-f` 以 `EVENTS_AFTER` 長輪詢持續追蹤 |
+| `... events [-f] [--after N]` | 一次列出事件（`TimeoutMs = 0`，不等待）；`-f` 預設從「現在」開始，以 `EVENTS_AFTER` 長輪詢（每次最長 30 秒）持續追蹤；`--after N` 從指定序號之後開始 |
 | `... --direct <上述任一>` | 維持 M2 的行為，直接開啟 driver（含新增的 `events` 與 V3 `policy show`），保留供 bring-up |
 
 `Signature()` 與 `-w` 邏輯維持。`LoadPolicyFile` 等程式碼改為呼叫 `shared/PolicyText`；Console 內不得保留任何重複的解析函式。
+
+經 service 時的額外規則：
+
+- **驗證 service 的回應再使用：** `HeaderSize`、`Version`、`EntrySize` 必須相符，`ReturnedCount * EntrySize` 不得超過實際收到的長度；錯誤訊息文字在列印前要確保以 NUL 結尾。
+- **`policy show` 檢查 V3 結構的大小：** driver 把 `V2.Size` 設為整個 V3 結構的大小，因此檢查的是 `sizeof(USB_BFF_POLICY_SUMMARY_V3)`，不是 `sizeof(V2)`。
+- **`events` 追蹤 `LoadId`：** 回應中的 `LoadId` 改變表示 driver 已重新載入，Console 印出訊息並把 `After` 重設為 0。`LostCount` 非 0 時警告並建議重新列舉。
+- 連線 pipe 時指定 `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`，避免連到假伺服器時被它模擬 client 的身分。
 
 ## 8. 實作順序
 
@@ -662,7 +692,7 @@ JSON 範例：
 | 2.5 | 控制裝置生命週期（D10）：`UsbBffControlInitialize`／`Acquire`／`Release`、filter 裝置的 cleanup、`UsbBffEventShutdown`（含 purge）、`UsbBffControlStopping`、`UsbBffControlGoneEvent` 與有限等待 | 無 client、service 單獨運作、Console `events -f` 單獨運作、Console `-w` 單獨運作，各種情況下 `pnputil /delete-driver ... /uninstall /force` 後都出現 `UsbBffEvtControlCleanup`、`UsbBffEvtControlDestroy` 與 `UsbBffEvtDriverUnload`，且沒有 `driver unload is deferred` 警告；client 分別收到 995（`ERROR_OPERATION_ABORTED`）或 1617（`ERROR_DEVICE_REMOVED`）後結束或重連；重新安裝後 `LoadId` 改變；Driver Verifier 下無洩漏 |
 | 3 | `PolicyText` 抽出；Service 骨架；`DriverClient`；`EventPump`、JSONL sink | Service 運作超過 1 分鐘仍為 `RUNNING`；有等待中的 `GET_EVENTS` 時 `sc stop` 數秒內停止；driver 重新載入後自動重連、`LoadId` 變化被偵測並重新輸出快照；重連到同一個 driver load 不產生重複 `seq`；`events.jsonl` 可被標準 JSON 解析器讀取 |
 | 4 | `PolicySync`；檔案監看；步驟 4～7 的版本規則 | 編輯 `policy.txt` 後數秒內生效；service 重啟不重複推送、不產生新的 `POLICY_CHANGED`；版本調低只記錄一次警告；只寫 `events.jsonl` 不觸發 policy 重新讀取；沒有任何規則的 policy 可成功推送；`EnableLkg = 0` 時不會每次 reconcile 都重推 |
-| 5 | IPC；Console 改走 service | 無 admin 的使用者連不上 pipe；`POLICY_APPLY` 錯誤訊息含行號 |
+| 5 | IPC；Console 改走 service | 無 admin 的使用者連不上 pipe；service 啟動後第一個 IPC client 立即連線可正常收發；`POLICY_APPLY` 錯誤訊息含行號；無 BOM 的 UTF-8 policy 可成功套用；版本不夠新時被拒絕且 `policy.txt` 不變；兩個 `events -f` 同時收到事件、第三個得到忙碌錯誤；driver 重新載入後 `events -f` 印出重載訊息並繼續；service 停止時閒置連線與等待中的長輪詢數秒內結束；預先佔用 pipe 名稱時 IPC 不啟動 |
 | 6 | 文件（Spec §15.2、§19、§20 更新）、安裝腳本、測試矩陣 | 見 §9 |
 
 ## 9. 測試矩陣與風險
@@ -673,7 +703,7 @@ JSON 範例：
 - **持久化競態：** 兩個執行緒同時 `SET_POLICY`（不同版本），結果與 LKG 必須一致；持久化期間 `REMOVE_POLICY`。
 - **事件：** 256 筆溢位與 `LostCount`；多個讀取者；等待中的 request 被取消、handle 關閉；DISPATCH_LEVEL 路徑（cycle port 完成）在 Driver Verifier 下無警告；composite 的 `FailCallback` 路徑與快取命中路徑各自的事件序列。
 - **控制裝置生命週期（D10）：** 以 `pnputil /delete-driver <oemNN.inf> /uninstall /force` 移除所有 hub filter 裝置（不要停用主控制器，見 §4.5），依序測：無 client；只有 service；只有 Console `--direct events -f`；只有 Console `-w`；service 與 Console 同時運作。每種情況確認控制裝置被刪除、driver 卸載（`UsbBffEvtDriverUnload`）、client 的錯誤碼正確；重新安裝後控制裝置重新建立、service 自動重連並偵測到 `LoadId` 變化；反覆安裝與卸載；卸載同時反覆 `policy set`；卸載前後 `policy show` 確認 LKG 仍在。`sc stop UsbBffClient` 在 filter 裝置存在時回傳 1052 屬預期，不列為失敗。
-- **Service：** 停止時有等待中的 `GET_EVENTS`；driver 在 service 運作中被重新載入；policy 檔寫到一半被讀取；版本倒退、同版本不同 Id（警告只記錄一次）；沒有任何規則的 policy；policy 檔不存在或內容無效時不影響已安裝的 policy；`EnableLkg = 0` 下不重複推送；`EventPump` 重連與檔案變更同時發生時只推送一次；JSON 日誌輪替；非 Administrators 開啟 pipe 與開啟 driver 皆被拒絕。
+- **Service：** 停止時有等待中的 `GET_EVENTS`；driver 在 service 運作中被重新載入；policy 檔寫到一半被讀取；版本倒退、同版本不同 Id（警告只記錄一次）；沒有任何規則的 policy；policy 檔不存在或內容無效時不影響已安裝的 policy；`EnableLkg = 0` 下不重複推送；`EventPump` 重連與檔案變更同時發生時只推送一次；JSON 日誌輪替；非 Administrators 開啟 pipe 與開啟 driver 皆被拒絕。**IPC：** 超過上限的 `PayloadSize`（含會使 `Size` 溢位的值）、標頭與 payload 長度不符、client 連上後不送資料（逾時後釋放 worker）、client 不讀回應、同時多個長輪詢、`TimeoutMs = 0` 不等待、driver 重新載入時的 `LoadId` 與 ring 重設、`POLICY_APPLY` 與檔案監看同時觸發只推送一次、`POLICY_APPLY` 與 `POLICY_CLEAR` 並行。
 - 全程 Driver Verifier，xHCI 環境（沿用 M1 §9 的限制）。
 
 **待驗證（接續 S20）**

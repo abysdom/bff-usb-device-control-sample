@@ -34,6 +34,7 @@ Build (Developer Command Prompt):
 #include <errno.h>
 
 #include "..\..\shared\UsbBffProtocol.h"
+#include "..\..\shared\UsbBffServiceProtocol.h"
 #include "..\..\shared\PolicyText.h"
 
 #define INITIAL_CAPACITY    16
@@ -576,21 +577,25 @@ static DWORD LoadPolicyFile(const WCHAR *Path, PVOID *Buffer, DWORD *BufferSize)
     return result;
 }
 
-static int RunPolicyCommand(int argc, WCHAR **argv)
+static int RunPolicyCommand(int argc, WCHAR **argv, int start)
 {
     HANDLE device;
     DWORD error;
+    int setArg = start + 1;
+    int fileArg = start + 2;
+    int forceArg = start + 3;
 
-    if ((argc == 4 || argc == 5) && _wcsicmp(argv[2], L"set") == 0)
+    if (((argc - start) == 3 || (argc - start) == 4) &&
+        _wcsicmp(argv[setArg], L"set") == 0)
     {
         PVOID policy;
         DWORD policySize;
         DWORD returned = 0;
         BOOL force = FALSE;
 
-        if (argc == 5)
+        if ((argc - start) == 4)
         {
-            if (_wcsicmp(argv[4], L"force") != 0)
+            if (_wcsicmp(argv[forceArg], L"force") != 0)
             {
                 wprintf(L"Usage: UsbDeviceControlConsole policy set <file> [force] | clear | show\n");
                 return 2;
@@ -598,7 +603,7 @@ static int RunPolicyCommand(int argc, WCHAR **argv)
             force = TRUE;
         }
 
-        error = LoadPolicyFile(argv[3], &policy, &policySize);
+        error = LoadPolicyFile(argv[fileArg], &policy, &policySize);
         if (error != ERROR_SUCCESS)
         {
             wprintf(L"Cannot load policy file (error %lu).\n", error);
@@ -635,7 +640,7 @@ static int RunPolicyCommand(int argc, WCHAR **argv)
         return 0;
     }
 
-    if (argc == 3 && _wcsicmp(argv[2], L"clear") == 0)
+    if ((argc - start) == 2 && _wcsicmp(argv[start + 1], L"clear") == 0)
     {
         DWORD returned = 0;
         device = UsbBffClientDriver(GENERIC_READ | GENERIC_WRITE);
@@ -657,7 +662,7 @@ static int RunPolicyCommand(int argc, WCHAR **argv)
         return 0;
     }
 
-    if (argc == 3 && _wcsicmp(argv[2], L"show") == 0)
+    if ((argc - start) == 2 && _wcsicmp(argv[start + 1], L"show") == 0)
     {
         USB_BFF_POLICY_SUMMARY_V3 summary;
         DWORD returned = 0;
@@ -714,6 +719,386 @@ static int RunPolicyCommand(int argc, WCHAR **argv)
 }
 
 // ---------------------------------------------------------------------------
+// Named-pipe service access
+// ---------------------------------------------------------------------------
+
+static DWORD ReadWholeFile(const WCHAR *Path, PVOID *Buffer, DWORD *Size)
+{
+    HANDLE File;
+    LARGE_INTEGER Length;
+    PVOID Data;
+    DWORD Read;
+
+    *Buffer = NULL;
+    *Size = 0;
+    File = CreateFileW(Path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (File == INVALID_HANDLE_VALUE) return GetLastError();
+    if (!GetFileSizeEx(File, &Length) || Length.QuadPart <= 0 ||
+        Length.QuadPart > USB_BFF_SERVICE_MAX_MESSAGE)
+    {
+        CloseHandle(File);
+        return ERROR_INVALID_DATA;
+    }
+    Data = malloc((size_t)Length.QuadPart);
+    if (Data == NULL)
+    {
+        CloseHandle(File);
+        return ERROR_OUTOFMEMORY;
+    }
+    if (!ReadFile(File, Data, (DWORD)Length.QuadPart, &Read, NULL) || Read != (DWORD)Length.QuadPart)
+    {
+        DWORD Error = GetLastError();
+        CloseHandle(File);
+        free(Data);
+        return Error ? Error : ERROR_READ_FAULT;
+    }
+    CloseHandle(File);
+    *Buffer = Data;
+    *Size = Read;
+    return ERROR_SUCCESS;
+}
+
+static DWORD OpenServicePipe(HANDLE *Pipe)
+{
+    DWORD Start = GetTickCount();
+    for (;;)
+    {
+        *Pipe = CreateFileW(USB_BFF_SERVICE_PIPE_NAME,
+                            GENERIC_READ | GENERIC_WRITE,
+                            0, NULL, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT |
+                                SECURITY_IDENTIFICATION,
+                            NULL);
+        if (*Pipe != INVALID_HANDLE_VALUE) return ERROR_SUCCESS;
+        if (GetLastError() != ERROR_PIPE_BUSY && GetLastError() != ERROR_FILE_NOT_FOUND)
+            return GetLastError();
+        if (GetTickCount() - Start >= 5000) return GetLastError();
+        Sleep(100);
+    }
+}
+
+static DWORD ServiceExchange(ULONG Command, ULONGLONG Argument, ULONG TimeoutMs,
+                             ULONG Flags, const void *Payload, ULONG PayloadSize,
+                             PVOID *ResponsePayload, ULONG *ResponsePayloadSize)
+{
+    USB_BFF_SVC_REQUEST Request;
+    USB_BFF_SVC_RESPONSE Response;
+    HANDLE Pipe;
+    DWORD Written, Read;
+    DWORD Error;
+    PVOID Data = NULL;
+    DWORD PipeMode = PIPE_READMODE_MESSAGE;
+
+    *ResponsePayload = NULL;
+    *ResponsePayloadSize = 0;
+    Error = OpenServicePipe(&Pipe);
+    if (Error != ERROR_SUCCESS) return Error;
+    if (!SetNamedPipeHandleState(Pipe, &PipeMode, NULL, NULL))
+    {
+        Error = GetLastError();
+        CloseHandle(Pipe);
+        return Error;
+    }
+    ZeroMemory(&Request, sizeof(Request));
+    Request.Size = sizeof(Request) + PayloadSize;
+    Request.Version = USB_BFF_SERVICE_PROTOCOL;
+    Request.Command = Command;
+    Request.Flags = Flags;
+    Request.Argument = Argument;
+    Request.TimeoutMs = TimeoutMs;
+    Request.PayloadSize = PayloadSize;
+    if (!WriteFile(Pipe, &Request, sizeof(Request), &Written, NULL))
+    {
+        Error = GetLastError();
+        CloseHandle(Pipe);
+        return Error;
+    }
+    if (PayloadSize != 0 && !WriteFile(Pipe, Payload, PayloadSize, &Written, NULL))
+    {
+        Error = GetLastError();
+        CloseHandle(Pipe);
+        return Error;
+    }
+    if (!ReadFile(Pipe, &Response, sizeof(Response), &Read, NULL))
+    {
+        Error = GetLastError();
+        CloseHandle(Pipe);
+        return Error;
+    }
+    if (Read != sizeof(Response) ||
+        Response.Size != sizeof(Response) + Response.PayloadSize ||
+        Response.Size > USB_BFF_SERVICE_MAX_MESSAGE ||
+        Response.Version != USB_BFF_SERVICE_PROTOCOL)
+    {
+        CloseHandle(Pipe);
+        return ERROR_INVALID_DATA;
+    }
+    if (Response.PayloadSize != 0)
+    {
+        Data = malloc(Response.PayloadSize);
+        if (Data == NULL)
+        {
+            CloseHandle(Pipe);
+            return ERROR_OUTOFMEMORY;
+        }
+        if (!ReadFile(Pipe, Data, Response.PayloadSize, &Read, NULL) ||
+            Read != Response.PayloadSize)
+        {
+            Error = GetLastError();
+            free(Data);
+            CloseHandle(Pipe);
+            return Error ? Error : ERROR_READ_FAULT;
+        }
+    }
+    CloseHandle(Pipe);
+    if (Response.Win32Error != ERROR_SUCCESS)
+    {
+        if (ResponsePayloadSize != NULL) *ResponsePayloadSize = Response.PayloadSize;
+        if (ResponsePayload != NULL) *ResponsePayload = Data;
+        return Response.Win32Error;
+    }
+    *ResponsePayload = Data;
+    *ResponsePayloadSize = Response.PayloadSize;
+    return ERROR_SUCCESS;
+}
+
+static void PrintServiceUnavailable(DWORD Error)
+{
+    wprintf(L"Cannot contact UsbDeviceControlService (error %lu).", Error);
+    if (Error == ERROR_ACCESS_DENIED)
+        wprintf(L" The named pipe requires an Administrator.");
+    else
+        wprintf(L" Start the service or use --direct.");
+    wprintf(L"\n");
+}
+
+static int RunServicePolicy(int argc, WCHAR **argv)
+{
+    PVOID Payload = NULL;
+    DWORD PayloadSize = 0;
+    PVOID Response = NULL;
+    ULONG ResponseSize = 0;
+    DWORD Error;
+
+    if (argc == 4 && _wcsicmp(argv[2], L"set") == 0)
+    {
+        Error = ReadWholeFile(argv[3], &Payload, &PayloadSize);
+        if (Error != ERROR_SUCCESS)
+        {
+            wprintf(L"Cannot read policy file (error %lu).\n", Error);
+            return 1;
+        }
+        Error = ServiceExchange(USB_BFF_SVC_POLICY_APPLY, 0, 0, 0,
+                                Payload, PayloadSize, &Response, &ResponseSize);
+        free(Payload);
+    }
+    else if (argc == 5 && _wcsicmp(argv[2], L"set") == 0 &&
+             _wcsicmp(argv[4], L"force") == 0)
+    {
+        wprintf(L"The service mode does not support 'force'; policy versions are synchronized safely.\n");
+        return 2;
+    }
+    else if (argc == 3 && _wcsicmp(argv[2], L"clear") == 0)
+    {
+        Error = ServiceExchange(USB_BFF_SVC_POLICY_CLEAR, 0, 0, 0,
+                                NULL, 0, &Response, &ResponseSize);
+        if (Error == ERROR_SUCCESS)
+        {
+            free(Response);
+            wprintf(L"Policy removed.\n");
+            return 0;
+        }
+    }
+    else if (argc == 3 && _wcsicmp(argv[2], L"show") == 0)
+    {
+        USB_BFF_POLICY_SUMMARY_V3 *Summary;
+        Error = ServiceExchange(USB_BFF_SVC_GET_STATUS, 0, 0, 0,
+                                NULL, 0, &Response, &ResponseSize);
+        if (Error == ERROR_SUCCESS)
+        {
+            Summary = (USB_BFF_POLICY_SUMMARY_V3 *)Response;
+            if (ResponseSize != sizeof(*Summary) ||
+                Summary->V2.Size != sizeof(*Summary) ||
+                Summary->V2.Version != USB_BFF_STRUCTURE_VERSION_V3)
+            {
+                free(Response);
+                wprintf(L"Service returned invalid policy status.\n");
+                return 1;
+            }
+            if (!Summary->V2.Present)
+            {
+                wprintf(L"No policy installed. source=none lkgPresent=%lu lkgPersisted=%lu lkgStatus=0x%08lX\n",
+                        Summary->LkgPresent, Summary->LkgPersisted, (ULONG)Summary->LkgLastStatus);
+            }
+            else
+            {
+                wprintf(L"Policy version %lu, mode %ls, rules %lu, id=",
+                        Summary->V2.PolicyVersion,
+                        Summary->V2.Mode == USB_BFF_MODE_ENFORCE ? L"enforce" : L"audit",
+                        Summary->V2.RuleCount);
+                PrintGuid(&Summary->V2.PolicyId);
+                wprintf(L", effective=");
+                PrintTime100ns(Summary->V2.EffectiveTime100ns);
+                wprintf(L" source=%ls lkgPresent=%lu lkgPersisted=%lu lkgStatus=0x%08lX\n",
+                        Summary->Source == USB_BFF_POLICY_SOURCE_LKG ? L"lkg" :
+                        Summary->Source == USB_BFF_POLICY_SOURCE_IOCTL ? L"ioctl" : L"none",
+                        Summary->LkgPresent, Summary->LkgPersisted, (ULONG)Summary->LkgLastStatus);
+            }
+            free(Response);
+            return 0;
+        }
+    }
+    else
+    {
+        wprintf(L"Usage: UsbDeviceControlConsole policy set <file> [force] | clear | show\n");
+        return 2;
+    }
+
+    if (Error != ERROR_SUCCESS)
+    {
+        if (Response != NULL && ResponseSize != 0)
+            fwprintf(stderr, L"Policy operation failed: %ls\n", (WCHAR *)Response);
+        else
+            PrintServiceUnavailable(Error);
+        free(Response);
+        return 1;
+    }
+    free(Response);
+    wprintf(L"Policy applied successfully.\n");
+    return 0;
+}
+
+static int RunServiceEvents(int argc, WCHAR **argv)
+{
+    BOOL follow = FALSE;
+    BOOL hasAfter = FALSE;
+    ULONGLONG after = 0;
+    int i;
+
+    for (i = 2; i < argc; i++)
+    {
+        if (_wcsicmp(argv[i], L"-f") == 0) follow = TRUE;
+        else if (_wcsicmp(argv[i], L"--after") == 0 && i + 1 < argc)
+        {
+            WCHAR *end = NULL;
+            errno = 0;
+            after = _wcstoui64(argv[++i], &end, 10);
+            if (argv[i][0] == L'-' || errno == ERANGE || end == argv[i] || *end != L'\0')
+                return 2;
+            hasAfter = TRUE;
+        }
+        else return 2;
+    }
+
+    BOOL skipping = follow && !hasAfter;    // start from "now", like the direct mode
+    GUID loadId = {0};
+    BOOL haveLoadId = FALSE;
+
+    for (;;)
+    {
+        PVOID Response = NULL;
+        ULONG ResponseSize = 0;
+        PUSB_BFF_GET_EVENTS_OUTPUT_V3 Out;
+        DWORD Error;
+
+        // A non-follow call must not wait; a follow call waits up to 30s per round trip.
+        Error = ServiceExchange(USB_BFF_SVC_EVENTS_AFTER, after,
+                                (follow && !skipping) ? 30000 : 0, 0,
+                                NULL, 0, &Response, &ResponseSize);
+        if (Error != ERROR_SUCCESS)
+        {
+            if (Response != NULL)
+                fwprintf(stderr, L"%ls\n", (WCHAR *)Response);
+            else
+                PrintServiceUnavailable(Error);
+            free(Response);
+            return 1;
+        }
+        if (ResponseSize < (ULONG)FIELD_OFFSET(USB_BFF_GET_EVENTS_OUTPUT_V3, Entries))
+        {
+            free(Response);
+            wprintf(L"Service returned invalid event data.\n");
+            return 1;
+        }
+        Out = (PUSB_BFF_GET_EVENTS_OUTPUT_V3)Response;
+        {
+            static const GUID Null = {0};
+            if (memcmp(&Out->LoadId, &Null, sizeof(GUID)) != 0)
+            {
+                if (haveLoadId && !IsEqualGUID(&Out->LoadId, &loadId))
+                {
+                    wprintf(L"The driver was reloaded; restarting the event stream.\n");
+                    loadId = Out->LoadId;
+                    after = 0;
+                    free(Response);
+                    continue;
+                }
+                loadId = Out->LoadId;
+                haveLoadId = TRUE;
+            }
+        }
+        if (Out->LostCount != 0) wprintf(L"Warning: %llu event(s) were lost.\n", Out->LostCount);
+        for (ULONG k = 0; k < Out->ReturnedCount; k++)
+        {
+            if (!skipping) PrintEvent(&Out->Entries[k]);
+            after = Out->Entries[k].Sequence;
+        }
+        BOOLEAN done = Out->ReturnedCount < USB_BFF_MAX_EVENTS_PER_CALL;
+        free(Response);
+        if (skipping) { if (done) skipping = FALSE; continue; }
+        if (!follow && done) break;
+    }
+    return 0;
+}
+
+static int RunServiceInventory(BOOL Verbose, BOOL Watch)
+{
+    ULONG lastSig = 0;
+    for (;;)
+    {
+        PVOID Response = NULL;
+        ULONG ResponseSize = 0;
+        PUSB_BFF_ENUM_DEVICES_OUTPUT_V2 Out;
+        DWORD Error = ServiceExchange(USB_BFF_SVC_ENUM_DEVICES, 0, 0, 0,
+                                     NULL, 0, &Response, &ResponseSize);
+        if (Error != ERROR_SUCCESS)
+        {
+            PrintServiceUnavailable(Error);
+            free(Response);
+            return 1;
+        }
+        const ULONG Header = (ULONG)FIELD_OFFSET(USB_BFF_ENUM_DEVICES_OUTPUT_V2, Entries);
+        if (ResponseSize < Header)
+        {
+            free(Response);
+            wprintf(L"Service returned invalid inventory data.\n");
+            return 1;
+        }
+        Out = (PUSB_BFF_ENUM_DEVICES_OUTPUT_V2)Response;
+        if (ResponseSize < Header ||
+            Out->HeaderSize != Header ||
+            Out->Version != USB_BFF_STRUCTURE_VERSION_V2 ||
+            Out->EntrySize != sizeof(USB_BFF_DEVICE_INFO_V2) ||
+            Out->ReturnedCount > (ResponseSize - Header) / Out->EntrySize)
+        {
+            free(Response);
+            wprintf(L"Service returned invalid inventory data.\n");
+            return 1;
+        }
+        ULONG sig = Signature(Out);
+        if (!Watch || sig != lastSig)
+        {
+            PrintInventory(Out, Verbose);
+            lastSig = sig;
+        }
+        free(Response);
+        if (!Watch) return 0;
+        Sleep(WATCH_INTERVAL_MS);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -724,13 +1109,14 @@ static void Usage(void)
             L"  -w  watch for changes (Ctrl+C to stop)\n"
             L"  policy set <file> [force] | clear | show\n"
             L"  events [-f] [--after N]\n"
-            L"  --direct events [-f] [--after N]\n");
+            L"  --direct <policy|events|inventory> ...\n");
 }
 
 int wmain(int argc, wchar_t **argv)
 {
     BOOL verbose = FALSE;
     BOOL watch = FALSE;
+    BOOL direct = FALSE;
     HANDLE device;
     USB_BFF_VERSION_V1 version;
     DWORD err;
@@ -738,30 +1124,36 @@ int wmain(int argc, wchar_t **argv)
     BOOL first = TRUE;
     int i;
 
-    if (argc > 1 && _wcsicmp(argv[1], L"events") == 0)
+    if (argc > 1 && _wcsicmp(argv[1], L"--direct") == 0)
     {
-        return RunEventsCommand(argc, argv, 2);
+        direct = TRUE;
+        if (argc > 2 && _wcsicmp(argv[2], L"events") == 0)
+            return RunEventsCommand(argc, argv, 3);
+        if (argc > 2 && _wcsicmp(argv[2], L"policy") == 0)
+            return RunPolicyCommand(argc, argv, 2);
     }
-    if (argc > 2 && _wcsicmp(argv[1], L"--direct") == 0 &&
-        _wcsicmp(argv[2], L"events") == 0)
+    else
     {
-        return RunEventsCommand(argc, argv, 3);
-    }
-    if (argc > 1 && _wcsicmp(argv[1], L"policy") == 0)
-    {
-        return RunPolicyCommand(argc, argv);
+        if (argc > 1 && _wcsicmp(argv[1], L"events") == 0)
+            return RunServiceEvents(argc, argv);
+        if (argc > 1 && _wcsicmp(argv[1], L"policy") == 0)
+            return RunServicePolicy(argc, argv);
     }
 
-    for (i = 1; i < argc; i++)
+    for (i = direct ? 2 : 1; i < argc; i++)
     {
         if (_wcsicmp(argv[i], L"-v") == 0)      verbose = TRUE;
         else if (_wcsicmp(argv[i], L"-w") == 0) watch = TRUE;
+        else if (direct && _wcsicmp(argv[i], L"inventory") == 0) {}
         else
         {
             Usage();
             return 2;
         }
     }
+
+    if (!direct)
+        return RunServiceInventory(verbose, watch);
 
     device = UsbBffClientDriver(GENERIC_READ);
     if (device == INVALID_HANDLE_VALUE)
